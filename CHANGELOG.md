@@ -1,3 +1,15 @@
+## Unreleased
+
+- Faster query results. With all the changes below, the HttpArena async-db test (20 rows for each request) is 37% faster on 1 core and 39% faster on 2 cores. The fortunes test is 8% faster. The API does not change.
+- Faster result rows.
+  - A row is still a `Map<String, dynamic>`, but all rows of a query share one column index. A row keeps only a list of its values. Before, the driver made a new map for each row and added each column to it.
+  - A row acts like a normal map. A new value for a column changes only that row. When you add or remove a key, the row first makes its own map, so the other rows do not change.
+  - Two columns with the same name give the same row as before: the key has the place of the first column and the value of the last column.
+  - A lookup with the same key object as the last lookup (for example, a constant key in generated code) finds the column without a hash and without a text compare.
+- Faster `json` and `jsonb` values. Simple JSON (ASCII text with no escapes, integers, lists, maps, `true`, `false` and `null`) goes through a small parser. Other JSON goes through the Dart decoder, as before. The values are the same as before.
+- Faster text values. ASCII text does not go through the UTF-8 decoder.
+- A `Map` parameter now goes to UTF-8 JSON in one step, with no `String` between.
+
 ## 3.2.2
 
 - The ready-built Linux libraries do not need `libgcc_s.so.1`. They need only glibc 2.34 or newer, as before. A `FROM scratch` Docker image with the Dart `/runtime/` files does not need a copy of `libgcc_s.so.1` for this package. The release build now links the Linux libraries with `cargo zigbuild`, and CI does a check of each library.

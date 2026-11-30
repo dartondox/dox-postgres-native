@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:isolate';
@@ -748,9 +749,9 @@ class _Link {
       _digits(v.inMicroseconds);
       _bytes(' microseconds'.codeUnits);
     } else if (v is Map) {
-      String text = json.encode(v);
-      if (inArray) return _quoted(text);
-      _bytes(utf8.encode(text));
+      if (inArray) return _quoted(json.encode(v));
+      // one pass to UTF-8, with no String between
+      _bytes(_jsonOut.convert(v));
     } else if (v is List && v is! Uint8List) {
       _ensure(1);
       _out[_len++] = 0x7b; // {
@@ -783,6 +784,7 @@ class _Link {
   static final Uint8List _true = Uint8List.fromList('TRUE'.codeUnits);
   static final Uint8List _false = Uint8List.fromList('FALSE'.codeUnits);
   static final Uint8List _null = Uint8List.fromList('NULL'.codeUnits);
+  static final JsonUtf8Encoder _jsonOut = JsonUtf8Encoder();
 
   /// Writes [v] as decimal text, without a String in between.
   void _digits(int v) {
@@ -984,23 +986,20 @@ class _Link {
     List<int> oids = known.oids;
     int rowCount = d.getUint32(at, Endian.little);
     at += 4;
-    List<Map<String, dynamic>> rows = List<Map<String, dynamic>>.generate(
+    List<Map<String, dynamic>> rows = List<Map<String, dynamic>>.filled(
       rowCount,
-      (_) => <String, dynamic>{},
-      growable: false,
+      const <String, dynamic>{},
     );
     for (int r = 0; r < rowCount; r++) {
-      Map<String, dynamic> row = rows[r];
+      List<Object?> values = List<Object?>.filled(count, null);
       for (int c = 0; c < count; c++) {
         int len = d.getInt32(at, Endian.little);
         at += 4;
-        if (len < 0) {
-          row[names[c]] = null;
-          continue;
-        }
-        row[names[c]] = _decode(oids[c], b, d, at, len);
+        if (len < 0) continue; // null
+        values[c] = _decode(oids[c], b, d, at, len);
         at += len;
       }
+      rows[r] = _Row(known, values);
     }
     return PgNativeResult(names, rows);
   }
@@ -1022,6 +1021,27 @@ class _Link {
   );
   static const String _hex = '0123456789abcdef';
 
+  /// The UTF-8 text in `b[at..end]`. ASCII text skips the decoder
+  /// object that each `utf8.decoder.convert` call makes.
+  static String _textOf(Uint8List b, int at, int end) {
+    for (int i = at; i < end; i++) {
+      if (b[i] >= 0x80) return utf8.decoder.convert(b, at, end);
+    }
+    return String.fromCharCodes(b, at, end);
+  }
+
+  /// The JSON text in `b[at..end]`. Simple JSON goes through
+  /// [_QuickJson], the rest through the Dart decoder.
+  static Object? _jsonOf(Uint8List b, int at, int end) {
+    // a big value gains little, and a value that is not simple near its
+    // end would be read twice
+    if (end - at <= _QuickJson.maxLength) {
+      Object? v = _QuickJson.parse(b, at, end);
+      if (!identical(v, _QuickJson.no)) return v;
+    }
+    return _json.convert(Uint8List.sublistView(b, at, end));
+  }
+
   /// One binary value. A type it does not know comes back as its binary
   /// bytes (`Uint8List`).
   static Object? _decode(int oid, Uint8List b, ByteData d, int at, int len) {
@@ -1035,7 +1055,7 @@ class _Link {
       case 21: // int2
         return d.getInt16(at);
       case 25 || 1043 || 19 || 1042: // text, varchar, name, bpchar
-        return utf8.decoder.convert(b, at, at + len);
+        return _textOf(b, at, at + len);
       case 701: // float8
         return d.getFloat64(at);
       case 700: // float4
@@ -1063,9 +1083,9 @@ class _Link {
       case 1700: // numeric
         return _numeric(d, at);
       case 114: // json
-        return _json.convert(Uint8List.sublistView(b, at, at + len));
+        return _jsonOf(b, at, at + len);
       case 3802 when len > 0 && b[at] == 1: // jsonb, version 1
-        return _json.convert(Uint8List.sublistView(b, at + 1, at + len));
+        return _jsonOf(b, at + 1, at + len);
       case 1186 when len == 16: // interval
         // ponytail: a month is 30 days, like Postgres justify_days
         return Duration(
@@ -1190,11 +1210,348 @@ class _Link {
 
 /// The columns of one result: the bytes they came in, names and type oids.
 class _Columns {
-  _Columns(this.head, this.names, this.oids);
+  _Columns(this.head, this.names, this.oids)
+    : index = _indexOf(names),
+      _seen = List<String?>.filled(names.length, null);
 
   final Uint8List head;
   final List<String> names;
   final List<int> oids;
+
+  /// column name to the place of its value in a row, in the order of the
+  /// columns. Shared by all rows of this sql, so it never changes.
+  final Map<String, int> index;
+
+  /// Two columns with the same name (eg. `select a.id, b.id`): the key
+  /// keeps the place of the first one and gets the value of the last one,
+  /// like a map that gets the columns one after the other.
+  static Map<String, int> _indexOf(List<String> names) {
+    Map<String, int> index = <String, int>{};
+    for (int c = 0; c < names.length; c++) {
+      index[names[c]] = c;
+    }
+    return index;
+  }
+
+  /// per place: the last key object that found it. Code reads a row
+  /// with the same constant keys each time (like a generated
+  /// `fromMap`), so the next read finds the place by `identical`, with
+  /// no hash and no compare of the text. On the HttpArena async-db test
+  /// the map lookup was 4% of the server CPU.
+  // ponytail: a scan of all places, so a key that is never identical
+  // (made at run time) costs that scan too. Fine for normal tables.
+  final List<String?> _seen;
+
+  /// the place of the value of [key] in a row, or null
+  int? place(Object? key) {
+    if (key is! String) return null;
+    List<String?> seen = _seen;
+    for (int c = 0; c < seen.length; c++) {
+      if (identical(seen[c], key)) return c;
+    }
+    int? i = index[key];
+    if (i != null) seen[i] = key;
+    return i;
+  }
+}
+
+/// One row: a map of column name to value. All rows of one sql share the
+/// column [_index], so a row holds only a list of its values. Before, each
+/// row was a new `LinkedHashMap` that got each column one by one (and grew
+/// on the way). On the HttpArena async-db test that was 14% of the server
+/// CPU.
+///
+/// It is a normal [Map]: a new value for a column changes the row only.
+/// When a key is added or removed, the row first makes its own map, so
+/// the shared index never changes.
+final class _Row extends MapBase<String, dynamic> {
+  _Row(this._columns, this._values);
+
+  final _Columns _columns;
+  Map<String, int> get _index => _columns.index;
+  final List<Object?> _values;
+
+  /// the row after a key was added or removed. Then it has all keys.
+  Map<String, dynamic>? _own;
+
+  Map<String, dynamic> _ownMap() {
+    Map<String, dynamic>? own = _own;
+    if (own != null) return own;
+    own = <String, dynamic>{};
+    for (MapEntry<String, int> e in _index.entries) {
+      own[e.key] = _values[e.value];
+    }
+    return _own = own;
+  }
+
+  @override
+  dynamic operator [](Object? key) {
+    Map<String, dynamic>? own = _own;
+    if (own != null) return own[key];
+    int? i = _columns.place(key);
+    return i == null ? null : _values[i];
+  }
+
+  @override
+  void operator []=(String key, dynamic value) {
+    Map<String, dynamic>? own = _own;
+    if (own != null) {
+      own[key] = value;
+      return;
+    }
+    int? i = _columns.place(key);
+    if (i == null) {
+      _ownMap()[key] = value;
+    } else {
+      _values[i] = value;
+    }
+  }
+
+  @override
+  dynamic remove(Object? key) => _ownMap().remove(key);
+
+  @override
+  void clear() {
+    Map<String, dynamic>? own = _own;
+    if (own == null) {
+      _own = <String, dynamic>{};
+    } else {
+      own.clear(); // so its open iterators see the change
+    }
+  }
+
+  /// a live view, like the keys of a normal map
+  @override
+  Iterable<String> get keys => _RowKeys(this);
+
+  @override
+  int get length => _own?.length ?? _index.length;
+
+  @override
+  bool get isEmpty => length == 0;
+
+  @override
+  bool get isNotEmpty => length != 0;
+
+  @override
+  bool containsKey(Object? key) =>
+      _own?.containsKey(key) ?? _index.containsKey(key);
+}
+
+/// A parser for the simple JSON that most json and jsonb values are:
+/// ASCII strings with no escapes, integers of up to 18 digits, lists,
+/// maps, true, false and null. It gives the same values as the Dart
+/// decoder. For other JSON (an escape, a non-ASCII byte, a decimal or
+/// exponent, deep nesting, bad JSON) it gives [no], and the caller lets
+/// the Dart decoder parse all of the value.
+///
+/// The Dart decoder makes several objects for each call. For a small
+/// value like `["a", "b"]` that is most of the cost. On the HttpArena
+/// async-db test (a jsonb list in each row) this made the server 17%
+/// faster.
+abstract final class _QuickJson {
+  /// the JSON is not simple
+  static const Object no = _QuickNo();
+
+  /// the longest JSON text it tries, in bytes
+  static const int maxLength = 4096;
+
+  /// lists and maps in lists and maps, at most. The parser is recursive.
+  static const int _maxDepth = 64;
+
+  // ponytail: static state, as a parse is sync and does not call out
+  static final Uint8List _none = Uint8List(0);
+  static Uint8List _b = _none;
+  static int _at = 0;
+  static int _end = 0;
+
+  static Object? parse(Uint8List b, int at, int end) {
+    _b = b;
+    _at = at;
+    _end = end;
+    Object? v = _value(0);
+    if (!identical(v, no)) {
+      _space();
+      if (_at != _end) v = no;
+    }
+    _b = _none; // keep no row buffer alive
+    return v;
+  }
+
+  // the loops below work on locals: a static field is a load (and a
+  // store) for each byte
+  static void _space() {
+    Uint8List b = _b;
+    int at = _at;
+    int end = _end;
+    while (at < end) {
+      int c = b[at];
+      if (c != 0x20 && c != 0x0a && c != 0x0d && c != 0x09) break;
+      at++;
+    }
+    _at = at;
+  }
+
+  static Object? _value(int depth) {
+    _space();
+    if (_at >= _end) return no;
+    int c = _b[_at];
+    if (c == 0x22) return _string();
+    if (c == 0x5b) return depth < _maxDepth ? _list(depth + 1) : no;
+    if (c == 0x7b) return depth < _maxDepth ? _map(depth + 1) : no;
+    if (c == 0x2d || (c >= 0x30 && c <= 0x39)) return _int();
+    if (_word(c == 0x74 ? 'true' : (c == 0x66 ? 'false' : 'null'))) {
+      return c == 0x74 ? true : (c == 0x66 ? false : null);
+    }
+    return no;
+  }
+
+  static bool _word(String w) {
+    if (_end - _at < w.length) return false;
+    for (int i = 0; i < w.length; i++) {
+      if (_b[_at + i] != w.codeUnitAt(i)) return false;
+    }
+    _at += w.length;
+    return true;
+  }
+
+  /// at the opening quote
+  static Object? _string() {
+    Uint8List b = _b;
+    int end = _end;
+    int start = _at + 1;
+    for (int at = start; at < end; at++) {
+      int c = b[at];
+      if (c == 0x22) {
+        _at = at + 1;
+        return String.fromCharCodes(b, start, at);
+      }
+      // an escape, a control byte (bad JSON) or a non-ASCII byte
+      if (c == 0x5c || c < 0x20 || c >= 0x80) return no;
+    }
+    return no;
+  }
+
+  static Object? _int() {
+    Uint8List b = _b;
+    int end = _end;
+    int at = _at;
+    bool minus = b[at] == 0x2d;
+    if (minus) at++;
+    int start = at;
+    int v = 0;
+    while (at < end) {
+      int c = b[at];
+      if (c < 0x30 || c > 0x39) break;
+      v = v * 10 + (c - 0x30);
+      at++;
+    }
+    _at = at;
+    int digits = at - start;
+    if (digits == 0 || digits > 18) return no;
+    // a leading zero (bad JSON)
+    if (digits > 1 && b[start] == 0x30) return no;
+    // a decimal or an exponent
+    if (at < end) {
+      int c = b[at];
+      if (c == 0x2e || c == 0x65 || c == 0x45) return no;
+    }
+    return minus ? -v : v;
+  }
+
+  /// at `[`
+  static Object? _list(int depth) {
+    _at++;
+    List<dynamic> list = <dynamic>[];
+    _space();
+    if (_at < _end && _b[_at] == 0x5d) {
+      _at++;
+      return list;
+    }
+    while (true) {
+      Object? v = _value(depth);
+      if (identical(v, no)) return no;
+      list.add(v);
+      _space();
+      if (_at >= _end) return no;
+      int c = _b[_at++];
+      if (c == 0x5d) return list;
+      if (c != 0x2c) return no;
+    }
+  }
+
+  /// at `{`
+  static Object? _map(int depth) {
+    _at++;
+    Map<String, dynamic> map = <String, dynamic>{};
+    _space();
+    if (_at < _end && _b[_at] == 0x7d) {
+      _at++;
+      return map;
+    }
+    while (true) {
+      _space();
+      if (_at >= _end || _b[_at] != 0x22) return no;
+      Object? key = _string();
+      if (identical(key, no)) return no;
+      _space();
+      if (_at >= _end || _b[_at++] != 0x3a) return no;
+      Object? v = _value(depth);
+      if (identical(v, no)) return no;
+      map[key as String] = v;
+      _space();
+      if (_at >= _end) return no;
+      int c = _b[_at++];
+      if (c == 0x7d) return map;
+      if (c != 0x2c) return no;
+    }
+  }
+}
+
+final class _QuickNo {
+  const _QuickNo();
+}
+
+/// The keys of a [_Row]. Like the keys of a normal map, it is a live
+/// view, and an iterator throws when a key is added or removed.
+final class _RowKeys extends Iterable<String> {
+  _RowKeys(this._row);
+
+  final _Row _row;
+
+  @override
+  Iterator<String> get iterator {
+    Map<String, dynamic>? own = _row._own;
+    if (own != null) return own.keys.iterator;
+    return _IndexKeys(_row, _row._index.keys.iterator);
+  }
+
+  @override
+  int get length => _row.length;
+
+  @override
+  bool get isEmpty => _row.isEmpty;
+
+  @override
+  bool contains(Object? element) => _row.containsKey(element);
+}
+
+/// The keys of a row with no map of its own. An add or a remove makes that
+/// map, so the next step throws, as on a normal map.
+final class _IndexKeys implements Iterator<String> {
+  _IndexKeys(this._row, this._keys);
+
+  final _Row _row;
+  final Iterator<String> _keys;
+
+  @override
+  bool moveNext() {
+    if (_row._own != null) throw ConcurrentModificationError(_row);
+    return _keys.moveNext();
+  }
+
+  @override
+  String get current => _keys.current;
 }
 
 /// Decodes one binary value of type [oid] like a result row does. For
