@@ -999,6 +999,11 @@ class _Link {
         values[c] = _decode(oids[c], b, d, at, len);
         at += len;
       }
+      if (known.hidden.isNotEmpty) {
+        for (int c in known.hidden) {
+          values[c] = null;
+        }
+      }
       rows[r] = _Row(known, values);
     }
     return PgNativeResult(names, rows);
@@ -1232,6 +1237,13 @@ class _Columns {
     }
     return index;
   }
+
+  /// the places that a later column with the same name hides. No key
+  /// finds them, so a row keeps no value there.
+  late final List<int> hidden = <int>[
+    for (int c = 0; c < names.length; c++)
+      if (index[names[c]] != c) c,
+  ];
 
   /// per place: the last key object that found it. Code reads a row
   /// with the same constant keys each time (like a generated
@@ -1565,3 +1577,7 @@ final class _IndexKeys implements Iterator<String> {
 /// tests.
 Object? decodeValue(int oid, Uint8List bytes) =>
     _Link._decode(oid, bytes, ByteData.sublistView(bytes), 0, bytes.length);
+
+/// For tests only (not exported by the package): the values that a row of a
+/// result keeps.
+List<Object?> debugRowValues(Map<String, dynamic> row) => (row as _Row)._values;
