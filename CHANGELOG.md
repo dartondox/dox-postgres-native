@@ -1,4 +1,4 @@
-## Unreleased
+## 3.2.3
 
 - Faster query results. The changes are below. No released method changes, and the class `PgNativePool` has no new member. `queryRows()` and `streamRows()` are new, in an extension.
 - New: `queryRows()` and `streamRows()` on a `PgNativePool`. They are `query()` and `stream()` with faster rows. They give a `PgNativeRows` result, and each row is a `PgNativeRow`. The next dox_orm release makes its models from these rows.
