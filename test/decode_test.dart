@@ -1,3 +1,5 @@
+import 'dart:convert';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dox_postgres_native/src/pool.dart';
@@ -54,4 +56,126 @@ void main() {
     expect(decodeValue(1007, array), <int?>[7, null, -2]);
     expect(decodeValue(99999, Uint8List.fromList(<int>[1, 2])), <int>[1, 2]);
   });
+
+  // the quick JSON parser must give what the Dart decoder gives, with the
+  // same types (int or double, List<dynamic>, Map<String, dynamic>) and
+  // key order, for simple and for other JSON
+  test('json and jsonb are the same as the Dart decoder', () {
+    List<String> docs = <String>[
+      '["fast", "new"]',
+      '[]',
+      '{}',
+      '[ ]',
+      ' { } ',
+      '"x"',
+      '""',
+      '0',
+      '-0',
+      '12',
+      '-12',
+      '123456789012345678',
+      '1234567890123456789',
+      '9223372036854775808',
+      '1.5',
+      '-0.0',
+      '1e3',
+      '1E3',
+      '2.50',
+      'true',
+      'false',
+      'null',
+      '[true,false,null]',
+      '{"a": 1, "b": [1, 2, {"c": "d"}], "e": null}',
+      '{"b":1,"a":2,"b":3}',
+      '{"k": "a\\"b"}',
+      '"café"',
+      '"\\u00e9"',
+      '[1,\n\t2\r]',
+      '[[[[[[[[[[1]]]]]]]]]]',
+      '[' * 100 + ']' * 100,
+      '"a\\nb"',
+      '{"emoji": "\u{1F600}"}',
+    ];
+    Random r = Random(7);
+    for (int i = 0; i < 2000; i++) {
+      docs.add(jsonEncode(_randomJson(r, 0)));
+    }
+    for (String doc in docs) {
+      Uint8List text = utf8.encode(doc);
+      Object? want = json.decode(doc);
+      expect(_shape(decodeValue(114, text)), _shape(want), reason: doc);
+      Uint8List jsonb = Uint8List.fromList(<int>[1, ...text]);
+      expect(_shape(decodeValue(3802, jsonb)), _shape(want), reason: doc);
+    }
+  });
+
+  test('text: ASCII and UTF-8', () {
+    for (String t in <String>[
+      '',
+      'plain',
+      'caf\u00e9',
+      '\u{1F600} x',
+      'a\u0000b',
+    ]) {
+      expect(decodeValue(25, utf8.encode(t)), t);
+      expect(decodeValue(1043, utf8.encode(t)), t);
+    }
+  });
+
+  test('bad json still throws', () {
+    for (String doc in <String>[
+      '[1,]',
+      '{"a"}',
+      '01',
+      '[1',
+      'nul',
+      '"a',
+      '-',
+    ]) {
+      expect(
+        () => decodeValue(114, utf8.encode(doc)),
+        throwsFormatException,
+        reason: doc,
+      );
+    }
+  });
+}
+
+/// a value with the type of each part, as text
+String _shape(Object? v) => switch (v) {
+  List<dynamic>() => '${v.runtimeType}[${v.map(_shape).join(',')}]',
+  Map<String, dynamic>() =>
+    '${v.runtimeType}{${v.entries.map((MapEntry<String, dynamic> e) => '${jsonEncode(e.key)}:${_shape(e.value)}').join(',')}}',
+  _ => '${v.runtimeType}:${jsonEncode(v)}',
+};
+
+Object? _randomJson(Random r, int depth) {
+  int kind = r.nextInt(depth > 3 ? 5 : 7);
+  switch (kind) {
+    case 0:
+      return null;
+    case 1:
+      return r.nextBool();
+    case 2:
+      return r.nextInt(1 << 32) - (1 << 31);
+    case 3:
+      return r.nextDouble() * 1000;
+    case 4:
+      // half plain ASCII (the quick path), half with escapes and non-ASCII
+      List<int> chars = (r.nextBool() ? 'abc XYZ09_-/' : 'ab"\\\né\u{1F600}')
+          .runes
+          .toList();
+      return String.fromCharCodes(<int>[
+        for (int i = r.nextInt(8); i > 0; i--) chars[r.nextInt(chars.length)],
+      ]);
+    case 5:
+      return <Object?>[
+        for (int i = r.nextInt(5); i > 0; i--) _randomJson(r, depth + 1),
+      ];
+    default:
+      return <String, Object?>{
+        for (int i = r.nextInt(5); i > 0; i--)
+          'k${r.nextInt(6)}': _randomJson(r, depth + 1),
+      };
+  }
 }
