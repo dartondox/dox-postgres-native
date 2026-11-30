@@ -125,6 +125,7 @@ void main() {
   test('bad json still throws', () {
     for (String doc in <String>[
       '[1,]',
+      '{"a":1,}',
       '{"a"}',
       '01',
       '[1',

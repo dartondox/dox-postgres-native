@@ -984,6 +984,8 @@ class _Link {
     }
     List<String> names = known.names;
     List<int> oids = known.oids;
+    // read once: no cost per row when no name repeats
+    List<int> hidden = known.hidden;
     int rowCount = d.getUint32(at, Endian.little);
     at += 4;
     List<Map<String, dynamic>> rows = List<Map<String, dynamic>>.filled(
@@ -998,6 +1000,11 @@ class _Link {
         if (len < 0) continue; // null
         values[c] = _decode(oids[c], b, d, at, len);
         at += len;
+      }
+      if (hidden.isNotEmpty) {
+        for (int c in hidden) {
+          values[c] = null;
+        }
       }
       rows[r] = _Row(known, values);
     }
@@ -1233,6 +1240,13 @@ class _Columns {
     return index;
   }
 
+  /// the places that a later column with the same name hides. No key
+  /// finds them, so a row keeps no value there.
+  late final List<int> hidden = <int>[
+    for (int c = 0; c < names.length; c++)
+      if (index[names[c]] != c) c,
+  ];
+
   /// per place: the last key object that found it. Code reads a row
   /// with the same constant keys each time (like a generated
   /// `fromMap`), so the next read finds the place by `identical`, with
@@ -1269,7 +1283,7 @@ final class _Row extends MapBase<String, dynamic> {
 
   final _Columns _columns;
   Map<String, int> get _index => _columns.index;
-  final List<Object?> _values;
+  List<Object?> _values;
 
   /// the row after a key was added or removed. Then it has all keys.
   Map<String, dynamic>? _own;
@@ -1281,6 +1295,8 @@ final class _Row extends MapBase<String, dynamic> {
     for (MapEntry<String, int> e in _index.entries) {
       own[e.key] = _values[e.value];
     }
+    // the map has the values now: a removed one must not stay in memory
+    _values = const <Object?>[];
     return _own = own;
   }
 
@@ -1308,13 +1324,18 @@ final class _Row extends MapBase<String, dynamic> {
   }
 
   @override
-  dynamic remove(Object? key) => _ownMap().remove(key);
+  dynamic remove(Object? key) {
+    // not a column: no change, so an open iterator goes on
+    if (_own == null && !_index.containsKey(key)) return null;
+    return _ownMap().remove(key);
+  }
 
   @override
   void clear() {
     Map<String, dynamic>? own = _own;
     if (own == null) {
       _own = <String, dynamic>{};
+      _values = const <Object?>[];
     } else {
       own.clear(); // so its open iterators see the change
     }
@@ -1558,3 +1579,7 @@ final class _IndexKeys implements Iterator<String> {
 /// tests.
 Object? decodeValue(int oid, Uint8List bytes) =>
     _Link._decode(oid, bytes, ByteData.sublistView(bytes), 0, bytes.length);
+
+/// For tests only (not exported by the package): the values that a row of a
+/// result keeps.
+List<Object?> debugRowValues(Map<String, dynamic> row) => (row as _Row)._values;
