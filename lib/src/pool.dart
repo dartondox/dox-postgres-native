@@ -23,6 +23,16 @@ class PgNativeResult {
   final List<Map<String, dynamic>> rows;
 }
 
+/// The result of [PgNativePoolRows.queryRows] and
+/// [PgNativePoolRows.streamRows]. It is a [PgNativeResult], but each of
+/// its [rows] is a [PgNativeRow], not a plain map.
+final class PgNativeRows extends PgNativeResult {
+  PgNativeRows._(super.columns, List<PgNativeRow> super.rows);
+
+  @override
+  List<PgNativeRow> get rows => super.rows as List<PgNativeRow>;
+}
+
 /// Stops a running query or stream. Give it as `cancelToken` to
 /// [PgNativePool.query] or [PgNativePool.stream], then call [cancel].
 ///
@@ -335,18 +345,21 @@ class PgNativePool {
     Object? parameters,
     int transaction = 0,
     PgCancelToken? cancelToken,
-  }) {
+  }) => _query<PgNativeResult>(sql, parameters, transaction, cancelToken);
+
+  /// [R] is [PgNativeRows]: each row is a [PgNativeRow], see
+  /// [_Link._onBatch].
+  Future<R> _query<R extends PgNativeResult>(
+    String sql,
+    Object? parameters,
+    int transaction,
+    PgCancelToken? cancelToken,
+  ) {
     ParsedSql parsed = parameters is List
         ? ParsedSql.direct(sql)
         : ParsedSql.named(sql);
     List<Object?> values = parsed.bind(parameters);
-    return _send<PgNativeResult>(
-      transaction,
-      0,
-      parsed.sql,
-      values,
-      cancelToken,
-    );
+    return _send<R>(transaction, 0, parsed.sql, values, cancelToken);
   }
 
   /// Runs [sql] and gives its rows in chunks of up to [chunkSize] rows.
@@ -371,7 +384,23 @@ class PgNativePool {
     int transaction = 0,
     int chunkSize = 1000,
     PgCancelToken? cancelToken,
-  }) {
+  }) => _stream<PgNativeResult>(
+    sql,
+    parameters,
+    transaction,
+    chunkSize,
+    cancelToken,
+    false,
+  );
+
+  Stream<R> _stream<R extends PgNativeResult>(
+    String sql,
+    Object? parameters,
+    int transaction,
+    int chunkSize,
+    PgCancelToken? cancelToken,
+    bool fast,
+  ) {
     if (chunkSize < 1 || chunkSize > 0x7fffffff) {
       throw ArgumentError.value(chunkSize, 'chunkSize', 'Must be at least 1');
     }
@@ -379,13 +408,14 @@ class PgNativePool {
         ? ParsedSql.direct(sql)
         : ParsedSql.named(sql);
     List<Object?> values = parsed.bind(parameters);
-    return _RowStream(
+    return _RowStream<R>(
       this,
       transaction,
       parsed.sql,
       values,
       chunkSize,
       cancelToken,
+      fast,
     ).controller.stream;
   }
 
@@ -416,10 +446,47 @@ class PgNativePool {
   }
 }
 
-/// One stream of [PgNativePool.stream]. It asks Rust for the next chunk
-/// only when the listener is ready for it, so at most about two chunks
-/// are in memory: one with the listener, one on the way.
-class _RowStream {
+/// The faster rows of a [PgNativePool]: `queryRows` and `streamRows`.
+///
+/// They are in an extension, so a class that implements [PgNativePool]
+/// needs no new member. They do not call [PgNativePool.query] or
+/// [PgNativePool.stream], so they do not see an override of these in a
+/// subclass. They work only on a pool that this package made.
+extension PgNativePoolRows on PgNativePool {
+  /// Like [PgNativePool.query], but each row is a [PgNativeRow]: faster
+  /// to make and smaller than a plain map. Code that reads each row once
+  /// (like an ORM that makes a model of it) uses this. See [PgNativeRow]
+  /// for what such a row can not do.
+  Future<PgNativeRows> queryRows(
+    String sql, {
+    Object? parameters,
+    int transaction = 0,
+    PgCancelToken? cancelToken,
+  }) => _query<PgNativeRows>(sql, parameters, transaction, cancelToken);
+
+  /// Like [PgNativePool.stream], but each row is a [PgNativeRow], as in
+  /// [queryRows].
+  Stream<PgNativeRows> streamRows(
+    String sql, {
+    Object? parameters,
+    int transaction = 0,
+    int chunkSize = 1000,
+    PgCancelToken? cancelToken,
+  }) => _stream<PgNativeRows>(
+    sql,
+    parameters,
+    transaction,
+    chunkSize,
+    cancelToken,
+    true,
+  );
+}
+
+/// One stream of [PgNativePool.stream] or [PgNativePoolRows.streamRows].
+/// It asks Rust for the next chunk only when the listener is ready for
+/// it, so at most about two chunks are in memory: one with the listener,
+/// one on the way.
+class _RowStream<R extends PgNativeResult> {
   _RowStream(
     this._pool,
     this._tx,
@@ -427,8 +494,9 @@ class _RowStream {
     this._values,
     this._chunk,
     this._token,
+    this.fast,
   ) {
-    controller = StreamController<PgNativeResult>(
+    controller = StreamController<R>(
       onListen: _start,
       onResume: _resume,
       onCancel: _stop,
@@ -441,7 +509,11 @@ class _RowStream {
   final List<Object?> _values;
   final int _chunk;
   final PgCancelToken? _token;
-  late final StreamController<PgNativeResult> controller;
+
+  /// the rows are [PgNativeRow]s, not plain maps. Then [R] is
+  /// [PgNativeRows].
+  final bool fast;
+  late final StreamController<R> controller;
 
   /// the request id in the link, -1 before the start
   int _id = -1;
@@ -480,7 +552,7 @@ class _RowStream {
   }
 
   /// A chunk from Rust, more come.
-  void chunk(PgNativeResult r) {
+  void chunk(R r) {
     if (_done) return;
     controller.add(r);
     if (controller.isPaused) {
@@ -491,7 +563,7 @@ class _RowStream {
   }
 
   /// The last chunk from Rust.
-  void end(PgNativeResult r) {
+  void end(R r) {
     if (_done) return;
     _done = true;
     if (r.rows.isNotEmpty) controller.add(r);
@@ -569,7 +641,7 @@ class _Link {
 
   /// Starts stream [s]. Gives back its request id.
   int open(
-    _RowStream s,
+    _RowStream<PgNativeResult> s,
     int pool,
     int tx,
     Uint8List sql,
@@ -858,7 +930,7 @@ class _Link {
       Object? slot = id < _pending.length ? _pending[id] : null;
       if (slot == null) continue;
       Uint8List sql = _sqls[id];
-      if (slot is _RowStream) {
+      if (slot is _RowStream<PgNativeResult>) {
         _onStream(slot, id, status, b, d, at, p, sql);
         continue;
       }
@@ -868,7 +940,10 @@ class _Link {
       try {
         switch (status) {
           case 0:
-            done.complete(_rows(b, d, at, sql));
+            // queryRows() waits for a PgNativeRows
+            done.complete(
+              _rows(b, d, at, sql, done is Completer<PgNativeRows>),
+            );
           case 1:
             done.completeError(PgServerException.fromFields(_fields(b, d, at)));
           case 2:
@@ -898,7 +973,7 @@ class _Link {
   /// A record for stream [s]: status 4 is a chunk (more come), any other
   /// ends it.
   void _onStream(
-    _RowStream s,
+    _RowStream<PgNativeResult> s,
     int id,
     int status,
     Uint8List b,
@@ -911,9 +986,9 @@ class _Link {
     try {
       switch (status) {
         case 4:
-          s.chunk(_rows(b, d, at, sql));
+          s.chunk(_rows(b, d, at, sql, s.fast));
         case 0:
-          s.end(_rows(b, d, at, sql));
+          s.end(_rows(b, d, at, sql, s.fast));
         case 1:
           s.fail(PgServerException.fromFields(_fields(b, d, at)));
         case 5:
@@ -954,10 +1029,19 @@ class _Link {
   /// the columns of the last result of each sql (the `Uint8List` of
   /// [ParsedSql], one per sql text). The same query gives the same columns,
   /// so most results skip the decode. The same name strings also keep
-  /// their hash code for the row maps. It goes away with its sql.
+  /// their hash code for the row maps, and the rows of [PgNativeRows]
+  /// share its column index. It goes away with its sql.
   static final Expando<_Columns> _columns = Expando<_Columns>();
 
-  static PgNativeResult _rows(Uint8List b, ByteData d, int at, Uint8List sql) {
+  /// [fast]: a [PgNativeRows] with a [PgNativeRow] for each row, and no
+  /// plain map is made.
+  static PgNativeResult _rows(
+    Uint8List b,
+    ByteData d,
+    int at,
+    Uint8List sql,
+    bool fast,
+  ) {
     int count = d.getUint16(at, Endian.little);
     int start = at;
     at += 2;
@@ -984,14 +1068,32 @@ class _Link {
     }
     List<String> names = known.names;
     List<int> oids = known.oids;
-    // read once: no cost per row when no name repeats
-    List<int> hidden = known.hidden;
     int rowCount = d.getUint32(at, Endian.little);
     at += 4;
-    List<Map<String, dynamic>> rows = List<Map<String, dynamic>>.filled(
-      rowCount,
-      const <String, dynamic>{},
-    );
+    if (!fast) {
+      // plain maps in a list of a fixed length, as before
+      List<Map<String, dynamic>> rows = List<Map<String, dynamic>>.filled(
+        rowCount,
+        const <String, dynamic>{},
+      );
+      for (int r = 0; r < rowCount; r++) {
+        Map<String, dynamic> row = rows[r] = <String, dynamic>{};
+        for (int c = 0; c < count; c++) {
+          int len = d.getInt32(at, Endian.little);
+          at += 4;
+          if (len < 0) {
+            row[names[c]] = null;
+            continue;
+          }
+          row[names[c]] = _decode(oids[c], b, d, at, len);
+          at += len;
+        }
+      }
+      return PgNativeResult(names, rows);
+    }
+    // read once: no cost per row when no name repeats
+    List<int> hidden = known.hidden;
+    List<PgNativeRow> rows = <PgNativeRow>[];
     for (int r = 0; r < rowCount; r++) {
       List<Object?> values = List<Object?>.filled(count, null);
       for (int c = 0; c < count; c++) {
@@ -1006,9 +1108,9 @@ class _Link {
           values[c] = null;
         }
       }
-      rows[r] = _Row(known, values);
+      rows.add(PgNativeRow._(known, values));
     }
-    return PgNativeResult(names, rows);
+    return PgNativeRows._(names, rows);
   }
 
   /// true when [b] from [start] to [end] has the bytes of [head]
@@ -1269,17 +1371,22 @@ class _Columns {
   }
 }
 
-/// One row: a map of column name to value. All rows of one sql share the
-/// column [_index], so a row holds only a list of its values. Before, each
-/// row was a new `LinkedHashMap` that got each column one by one (and grew
-/// on the way). On the HttpArena async-db test that was 14% of the server
-/// CPU.
+/// One row of [PgNativePoolRows.queryRows] and
+/// [PgNativePoolRows.streamRows]: a map of column name to value. All rows
+/// of one sql share the column [_index], so a row holds only a list of
+/// its values. A plain row of [PgNativePool.query] is a new
+/// `LinkedHashMap` that gets each column one by one (and grows on the
+/// way). On the HttpArena async-db test that was 14% of the server CPU.
 ///
-/// It is a normal [Map]: a new value for a column changes the row only.
-/// When a key is added or removed, the row first makes its own map, so
-/// the shared index never changes.
-final class _Row extends MapBase<String, dynamic> {
-  _Row(this._columns, this._values);
+/// It acts like a normal [Map]: a new value for a column changes the row
+/// only. When a key is added or removed, the row first makes its own map,
+/// so the shared index never changes.
+///
+/// It is not a `LinkedHashMap`, so Dart can not send it to an isolate of
+/// another isolate group (`Isolate.spawnUri`). `Map.of(row)` gives a plain
+/// map with the same keys and values.
+final class PgNativeRow extends MapBase<String, dynamic> {
+  PgNativeRow._(this._columns, this._values);
 
   final _Columns _columns;
   Map<String, int> get _index => _columns.index;
@@ -1344,6 +1451,19 @@ final class _Row extends MapBase<String, dynamic> {
   /// a live view, like the keys of a normal map
   @override
   Iterable<String> get keys => _RowKeys(this);
+
+  /// straight over the shared index, with no lookup for each key. So
+  /// `Map.of(row)` is cheap.
+  @override
+  void forEach(void Function(String key, dynamic value) action) {
+    Map<String, dynamic>? own = _own;
+    if (own != null) return own.forEach(action);
+    for (MapEntry<String, int> e in _index.entries) {
+      action(e.key, _values[e.value]);
+      // a key was added or removed, as on a normal map
+      if (_own != null) throw ConcurrentModificationError(this);
+    }
+  }
 
   @override
   int get length => _own?.length ?? _index.length;
@@ -1533,12 +1653,12 @@ final class _QuickNo {
   const _QuickNo();
 }
 
-/// The keys of a [_Row]. Like the keys of a normal map, it is a live
+/// The keys of a [PgNativeRow]. Like the keys of a normal map, it is a live
 /// view, and an iterator throws when a key is added or removed.
 final class _RowKeys extends Iterable<String> {
   _RowKeys(this._row);
 
-  final _Row _row;
+  final PgNativeRow _row;
 
   @override
   Iterator<String> get iterator {
@@ -1562,7 +1682,7 @@ final class _RowKeys extends Iterable<String> {
 final class _IndexKeys implements Iterator<String> {
   _IndexKeys(this._row, this._keys);
 
-  final _Row _row;
+  final PgNativeRow _row;
   final Iterator<String> _keys;
 
   @override
@@ -1582,4 +1702,5 @@ Object? decodeValue(int oid, Uint8List bytes) =>
 
 /// For tests only (not exported by the package): the values that a row of a
 /// result keeps.
-List<Object?> debugRowValues(Map<String, dynamic> row) => (row as _Row)._values;
+List<Object?> debugRowValues(Map<String, dynamic> row) =>
+    (row as PgNativeRow)._values;

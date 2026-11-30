@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
@@ -12,10 +13,125 @@ int port = int.parse(Platform.environment['DB_PORT'] ?? '5432');
 
 late PgNativePool pool;
 
+/// the rows of `queryRows`: each one is a [PgNativeRow]
 Future<List<Map<String, dynamic>>> rows(
   String sql, [
   Map<String, Object?>? parameters,
-]) async => (await pool.query(sql, parameters: parameters)).rows;
+]) async => (await pool.queryRows(sql, parameters: parameters)).rows;
+
+/// the rows of `query` and of `stream`: plain maps
+Future<List<List<Map<String, dynamic>>>> plainRows(
+  String sql, [
+  Map<String, Object?>? parameters,
+]) async {
+  return <List<Map<String, dynamic>>>[
+    (await pool.query(sql, parameters: parameters)).rows,
+    for (PgNativeResult chunk
+        in await pool.stream(sql, parameters: parameters).toList())
+      chunk.rows,
+  ];
+}
+
+/// the rows of `queryRows` and of `streamRows`
+Future<List<List<PgNativeRow>>> fastRows(
+  String sql, [
+  Map<String, Object?>? parameters,
+]) async {
+  return <List<PgNativeRow>>[
+    (await pool.queryRows(sql, parameters: parameters)).rows,
+    for (PgNativeRows chunk
+        in await pool.streamRows(sql, parameters: parameters).toList())
+      chunk.rows,
+  ];
+}
+
+/// an isolate that sends one message back: of another isolate group
+/// ([groups], `Isolate.spawnUri`) or of this one
+Future<SendPort> echoIsolate(bool groups) async {
+  ReceivePort hello = ReceivePort();
+  addTearDown(hello.close);
+  if (groups) {
+    await Isolate.spawnUri(
+      Uri.dataFromString(
+        "import 'dart:isolate';"
+        'void main(List<String> a, SendPort out) {'
+        ' ReceivePort port = ReceivePort(); out.send(port.sendPort);'
+        ' port.listen((dynamic m) {'
+        ' (m[0] as SendPort).send(m[1]); port.close(); }); }',
+        mimeType: 'application/dart',
+      ),
+      <String>[],
+      hello.sendPort,
+    );
+  } else {
+    await Isolate.spawn(_echo, hello.sendPort);
+  }
+  return await hello.first as SendPort;
+}
+
+/// [row] after a trip to an echo isolate and back
+Future<Object?> echoed(bool groups, Map<String, dynamic> row) async {
+  SendPort worker = await echoIsolate(groups);
+  ReceivePort got = ReceivePort();
+  addTearDown(got.close);
+  worker.send(<Object>[got.sendPort, row]);
+  return got.first;
+}
+
+/// JSON of more than 4 KB: the Dart decoder reads it, not the small parser
+final Map<String, dynamic> bigJson = <String, dynamic>{
+  for (int i = 0; i < 300; i++) 'key_$i': <Object?>['value $i', i, null],
+};
+
+/// one row with each type that can go to another isolate group. Not in
+/// it: `DateTime` and `Duration` (an interval), which Dart does not send
+/// to another group.
+const String typesSql =
+    'SELECT 1::int2 AS i2, 2::int4 AS i4, 9007199254740993::int8 AS i8, '
+    '1.5::float8 AS f8, 12345.678901::numeric AS num, true AS b, '
+    "'text é' AS t, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid AS u, "
+    "'\\x010203'::bytea AS by, '12:34:56'::time AS tm, NULL::int AS n, "
+    """'{"a": [1, "x", null], "b": {"c": true}}'::json AS j, """
+    """'{"a": [1, "x", null], "b": {"c": true}}'::jsonb AS jb, """
+    r"""'{"e": "caf\u00e9 \"q\"", "f": 1.5}'::jsonb AS esc, """
+    '@big::jsonb AS big, ARRAY[1, 2]::int4[] AS ai, '
+    "ARRAY['x', NULL]::text[] AS at, "
+    """ARRAY['{"k": 1}', '[2, "y"]']::jsonb[] AS aj, """
+    """ARRAY['{"k": 1}', '[2, "y"]']::json[] AS ajs""";
+
+final Map<String, dynamic> typesRow = <String, dynamic>{
+  'i2': 1,
+  'i4': 2,
+  'i8': 9007199254740993,
+  'f8': 1.5,
+  'num': '12345.678901',
+  'b': true,
+  't': 'text é',
+  'u': 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+  'by': Uint8List.fromList(<int>[1, 2, 3]),
+  'tm': '12:34:56',
+  'n': null,
+  'j': <String, dynamic>{
+    'a': <Object?>[1, 'x', null],
+    'b': <String, dynamic>{'c': true},
+  },
+  'jb': <String, dynamic>{
+    'a': <Object?>[1, 'x', null],
+    'b': <String, dynamic>{'c': true},
+  },
+  'esc': <String, dynamic>{'e': 'café "q"', 'f': 1.5},
+  'big': bigJson,
+  'ai': <int>[1, 2],
+  'at': <String?>['x', null],
+  'aj': <Object?>[
+    <String, dynamic>{'k': 1},
+    <Object?>[2, 'y'],
+  ],
+  'ajs': <Object?>[
+    <String, dynamic>{'k': 1},
+    <Object?>[2, 'y'],
+  ],
+};
 
 void main() {
   setUpAll(
@@ -155,44 +271,90 @@ void main() {
     },
   );
 
-  // a Dart rule: only core types can go to another isolate group. A row in
-  // the same group works, a row to another group needs a copy.
+  // a Dart rule: only core types can go to another isolate group. The
+  // rows of query() and stream() are plain maps, so they go to any isolate.
   for (bool groups in <bool>[true, false]) {
-    test('a row to an isolate, other group: $groups', () async {
-      ReceivePort hello = ReceivePort();
-      ReceivePort got = ReceivePort();
-      addTearDown(hello.close);
-      addTearDown(got.close);
-      if (groups) {
-        await Isolate.spawnUri(
-          Uri.dataFromString(
-            "import 'dart:isolate';"
-            'void main(List<String> a, SendPort out) {'
-            ' ReceivePort port = ReceivePort(); out.send(port.sendPort);'
-            ' port.listen((dynamic m) {'
-            ' (m[0] as SendPort).send(m[1]); port.close(); }); }',
-            mimeType: 'application/dart',
-          ),
-          <String>[],
-          hello.sendPort,
-        );
-      } else {
-        await Isolate.spawn(_echo, hello.sendPort);
+    test('a plain row to an isolate, other group: $groups', () async {
+      List<List<Map<String, dynamic>>> lists = await plainRows(
+        typesSql,
+        <String, Object?>{'big': bigJson},
+      );
+      expect(lists, hasLength(2));
+      for (List<Map<String, dynamic>> list in lists) {
+        Map<String, dynamic> row = list.single;
+        expect(row, isA<LinkedHashMap<String, dynamic>>());
+        expect(row, isNot(isA<PgNativeRow>()));
+        expect(row, typesRow);
+        expect(await echoed(groups, row), typesRow);
       }
-      SendPort worker = await hello.first as SendPort;
-      Map<String, dynamic> row = (await rows('SELECT 1 AS a, 2 AS b')).single;
-      if (groups) {
-        expect(
-          () => worker.send(<Object>[got.sendPort, row]),
-          throwsArgumentError,
-        );
-        worker.send(<Object>[got.sendPort, Map<String, dynamic>.of(row)]);
-      } else {
-        worker.send(<Object>[got.sendPort, row]);
+    });
+
+    // a row of queryRows() and streamRows() needs a copy for another group
+    test('a PgNativeRow to an isolate, other group: $groups', () async {
+      List<List<PgNativeRow>> lists = await fastRows(
+        typesSql,
+        <String, Object?>{'big': bigJson},
+      );
+      expect(lists, hasLength(2));
+      for (List<PgNativeRow> list in lists) {
+        PgNativeRow row = list.single;
+        expect(row, typesRow);
+        if (groups) {
+          await expectLater(echoed(groups, row), throwsArgumentError);
+          Map<String, dynamic> copy = Map<String, dynamic>.of(row);
+          expect(copy, isA<LinkedHashMap<String, dynamic>>());
+          expect(await echoed(groups, copy), typesRow);
+        } else {
+          expect(await echoed(groups, row), typesRow);
+        }
       }
-      expect(await got.first, <String, dynamic>{'a': 1, 'b': 2});
     });
   }
+
+  // queryRows() and streamRows() are in an extension, so the class has
+  // no new member
+  test('a class that implements the pool needs no new member', () async {
+    PgNativePool wrapped = _ReleasedPool(pool);
+    expect(
+      (await wrapped.query('SELECT 1 AS a')).rows.single,
+      <String, dynamic>{'a': 1},
+    );
+  });
+
+  test('a plain row: two columns with the same name', () async {
+    for (List<Map<String, dynamic>> list in await plainRows(
+      'SELECT 1 AS id, 2 AS x, 3 AS id',
+    )) {
+      expect(list.single.keys, <String>['id', 'x']);
+      expect(list.single, <String, dynamic>{'id': 3, 'x': 2});
+    }
+  });
+
+  test('the rows of a stream are normal maps too', () async {
+    for (List<Map<String, dynamic>> list in <List<Map<String, dynamic>>>[
+      ...await plainRows('SELECT n AS a FROM generate_series(1, 2) n'),
+      ...await fastRows('SELECT n AS a FROM generate_series(1, 2) n'),
+    ]) {
+      list[0]['b'] = 1;
+      expect(list[0], <String, dynamic>{'a': 1, 'b': 1});
+      expect(list[1], <String, dynamic>{'a': 2});
+    }
+  });
+
+  test('forEach of a row: the keys in order, and a change throws', () async {
+    Map<String, dynamic> row = (await rows('SELECT 1 AS id, 2 AS x, 3 AS id'))
+        .single;
+    List<String> seen = <String>[];
+    row.forEach((String k, dynamic v) => seen.add('$k=$v'));
+    expect(seen, <String>['id=3', 'x=2']);
+    expect(
+      () => row.forEach((String k, dynamic v) => row.remove('x')),
+      throwsConcurrentModificationError,
+    );
+    seen.clear();
+    row.forEach((String k, dynamic v) => seen.add('$k=$v'));
+    expect(seen, <String>['id=3']);
+  });
 
   test('a row keeps no value of a column that a later one hides', () async {
     Map<String, dynamic> row = (await rows("SELECT 'big' AS a, 1 AS a")).single;
@@ -276,4 +438,45 @@ void _echo(SendPort out) {
     (message[0] as SendPort).send(message[1]);
     port.close();
   });
+}
+
+/// A pool that implements [PgNativePool] with the members of the released
+/// 3.2.2 and no `noSuchMethod`. A new member of the class is a compile
+/// error here, as in an app that has such a class (eg. a fake for tests).
+class _ReleasedPool implements PgNativePool {
+  _ReleasedPool(this.inner);
+
+  final PgNativePool inner;
+
+  @override
+  int get handle => inner.handle;
+
+  @override
+  Future<PgNativeResult> query(
+    String sql, {
+    Object? parameters,
+    int transaction = 0,
+    PgCancelToken? cancelToken,
+  }) => inner.query(sql, parameters: parameters, transaction: transaction);
+
+  @override
+  Stream<PgNativeResult> stream(
+    String sql, {
+    Object? parameters,
+    int transaction = 0,
+    int chunkSize = 1000,
+    PgCancelToken? cancelToken,
+  }) => inner.stream(sql, parameters: parameters, chunkSize: chunkSize);
+
+  @override
+  Future<int> begin() => inner.begin();
+
+  @override
+  Future<void> commit(int transaction) => inner.commit(transaction);
+
+  @override
+  Future<void> rollback(int transaction) => inner.rollback(transaction);
+
+  @override
+  void close() => inner.close();
 }
