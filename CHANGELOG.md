@@ -4,6 +4,7 @@
 - Faster result rows.
   - A row is still a `Map<String, dynamic>`, but all rows of a query share one column index. A row keeps only a list of its values. Before, the driver made a new map for each row and added each column to it.
   - A row acts like a normal map. A new value for a column changes only that row. When you add or remove a key, the row first makes its own map, so the other rows do not change.
+  - A row is not a `LinkedHashMap` now, so Dart cannot send it to an isolate of another isolate group (`Isolate.spawnUri`, `CoreFlags.isolateGroups`). Send `Map.of(row)`. As before, a row with a `DateTime` cannot go to another group. `IsolateBus` of the next dox_core release makes the copy for you. A row to an isolate of the same group works as before.
   - Two columns with the same name give the same row as before: the key has the place of the first column and the value of the last column.
   - A lookup with the same key object as the last lookup (for example, a constant key in generated code) finds the column without a hash and without a text compare.
 - Faster `json` and `jsonb` values. Simple JSON (ASCII text with no escapes, integers, lists, maps, `true`, `false` and `null`) goes through a small parser. Other JSON goes through the Dart decoder, as before. The values are the same as before.

@@ -1,4 +1,6 @@
 import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:dox_postgres_native/dox_postgres_native.dart';
 import 'package:test/test.dart';
@@ -152,6 +154,84 @@ void main() {
     },
   );
 
+  // a Dart rule: only core types can go to another isolate group. A row in
+  // the same group works, a row to another group needs a copy.
+  for (bool groups in <bool>[true, false]) {
+    test('a row to an isolate, other group: $groups', () async {
+      ReceivePort hello = ReceivePort();
+      ReceivePort got = ReceivePort();
+      addTearDown(hello.close);
+      addTearDown(got.close);
+      if (groups) {
+        await Isolate.spawnUri(
+          Uri.dataFromString(
+            "import 'dart:isolate';"
+            'void main(List<String> a, SendPort out) {'
+            ' ReceivePort port = ReceivePort(); out.send(port.sendPort);'
+            ' port.listen((dynamic m) {'
+            ' (m[0] as SendPort).send(m[1]); port.close(); }); }',
+            mimeType: 'application/dart',
+          ),
+          <String>[],
+          hello.sendPort,
+        );
+      } else {
+        await Isolate.spawn(_echo, hello.sendPort);
+      }
+      SendPort worker = await hello.first as SendPort;
+      Map<String, dynamic> row = (await rows('SELECT 1 AS a, 2 AS b')).single;
+      if (groups) {
+        expect(
+          () => worker.send(<Object>[got.sendPort, row]),
+          throwsArgumentError,
+        );
+        worker.send(<Object>[got.sendPort, Map<String, dynamic>.of(row)]);
+      } else {
+        worker.send(<Object>[got.sendPort, row]);
+      }
+      expect(await got.first, <String, dynamic>{'a': 1, 'b': 2});
+    });
+  }
+
+  test('a remove of a key that is not there changes nothing', () async {
+    Map<String, dynamic> row = (await rows('SELECT 1 AS a, 2 AS b')).single;
+    for (String _ in row.keys) {
+      expect(row.remove('zz'), isNull);
+    }
+    expect(row, <String, dynamic>{'a': 1, 'b': 2});
+  });
+
+  // the row may be kept (eg. in a cache) after a big or secret value left it
+  test('a removed value does not stay in memory', () async {
+    for (void Function(Map<String, dynamic>) drop
+        in <void Function(Map<String, dynamic>)>[
+          (Map<String, dynamic> r) => r.remove('b'),
+          (Map<String, dynamic> r) => r.clear(),
+          (Map<String, dynamic> r) {
+            r['z'] = 1;
+            r['b'] = null;
+          },
+        ]) {
+      (Map<String, dynamic>, WeakReference<Object>) made =
+          await Future<(Map<String, dynamic>, WeakReference<Object>)>(() async {
+            Map<String, dynamic> row = (await rows(
+              "SELECT 1 AS a, '\\x010203'::bytea AS b",
+            )).single;
+            Object value = row['b'] as Object;
+            drop(row);
+            return (row, WeakReference<Object>(value));
+          });
+      List<Uint8List> fill = <Uint8List>[];
+      for (int i = 0; i < 300 && made.$2.target != null; i++) {
+        fill.add(Uint8List(4 << 20));
+        if (fill.length > 8) fill.clear();
+        await Future<void>.delayed(const Duration(milliseconds: 2));
+      }
+      expect(made.$2.target, isNull);
+      expect(made.$1.containsKey('b') && made.$1['b'] != null, isFalse);
+    }
+  });
+
   // a Map parameter is written as JSON in one pass to UTF-8
   test('a map parameter as json and jsonb', () async {
     Map<String, dynamic> value = <String, dynamic>{
@@ -172,5 +252,16 @@ void main() {
     )).single;
     expect(row['j'], value);
     expect(row['b'], value);
+  });
+}
+
+/// sends one message back to the port in it
+void _echo(SendPort out) {
+  ReceivePort port = ReceivePort();
+  out.send(port.sendPort);
+  port.listen((dynamic m) {
+    List<Object?> message = m as List<Object?>;
+    (message[0] as SendPort).send(message[1]);
+    port.close();
   });
 }
