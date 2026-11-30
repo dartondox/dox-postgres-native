@@ -984,6 +984,8 @@ class _Link {
     }
     List<String> names = known.names;
     List<int> oids = known.oids;
+    // read once: no cost per row when no name repeats
+    List<int> hidden = known.hidden;
     int rowCount = d.getUint32(at, Endian.little);
     at += 4;
     List<Map<String, dynamic>> rows = List<Map<String, dynamic>>.filled(
@@ -999,8 +1001,8 @@ class _Link {
         values[c] = _decode(oids[c], b, d, at, len);
         at += len;
       }
-      if (known.hidden.isNotEmpty) {
-        for (int c in known.hidden) {
+      if (hidden.isNotEmpty) {
+        for (int c in hidden) {
           values[c] = null;
         }
       }
