@@ -39,15 +39,15 @@ const List<int> _waitSeconds = <int>[1, 3];
 /// `dart run tool/native_hashes.dart v<version>`
 const Map<String, String> _sha256 = <String, String>{
   'dox_postgres_native-linux-arm64.so':
-      '974cdf0d2ff9019f5e9b25a1995a82ef41dfb7b64fefd98a41d26cbccd5f1a64',
+      '277b8ee70e5f8e21d9d997b9da325466affe22c17b4138fb3e8ad2b268afd49a',
   'dox_postgres_native-linux-x64.so':
-      'e385688edea142264f45093f4ebb2420ab0d9353f789f2ad069e7fb4ccf68f97',
+      '98a014372bbdf10cdec5e4f31a661527b1311cff57120679eeef63f4f66bc6ed',
   'dox_postgres_native-macos-arm64.dylib':
-      'f505c52798b4b256323f40107d9e3343f4953eebf73644662312574308cb0c51',
+      '6c28ef02b8f85d86ab6dd58cca705bae0bd549ffb1f6a24f901c3969d5a804ab',
   'dox_postgres_native-macos-x64.dylib':
-      '465ee5ebf653e5fe418688d2fd7fcbd36db4b0f3e5b2cca4b98badfe5009c6aa',
+      'e63bffdf855c13430a85ef942c8ab712f8cd2459f7df3841deb78d50080eb54a',
   'dox_postgres_native-windows-x64.dll':
-      '46a399d75f546cd87b1f26fd65730b63105e784e72395826f13c56e99c1c78b6',
+      '06fa6ff4d871e76855aabf27410f72aa6b39a65194b377d11cee9061a0e6f0c8',
 };
 
 void main(List<String> args) async {
