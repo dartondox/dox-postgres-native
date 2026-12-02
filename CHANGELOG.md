@@ -1,3 +1,7 @@
+## Unreleased
+
+- Security: `ctutils` 0.4.4 (was 0.4.3, RUSTSEC-2026-0385). The old version did not compare in constant time. The driver uses it only through the SCRAM login (`hmac`, `sha2`). The risk was low.
+
 ## 3.2.3
 
 - Faster query results. The changes are below. No released method changes, and the class `PgNativePool` has no new member. `queryRows()` and `streamRows()` are new, in an extension.
