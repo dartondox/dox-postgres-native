@@ -212,6 +212,29 @@ void main() {
     });
   });
 
+  test('text: the ASCII check stops at the end of the value', () async {
+    // In the result buffer of Rust, the i32 length (little endian) of the
+    // next value comes straight after a value. A length of 233 starts with
+    // the byte 0xE9, a non-ASCII byte. The 8-byte check must not read it.
+    // Lengths 0 to 17 put the end of `t` at each place in a word.
+    // ponytail: a check that reads past the end still gives the same text
+    // here (the decoder reads only the value); it can only throw at the
+    // end of the buffer, which decode_test covers.
+    String long = 'b' * 233;
+    for (int n = 0; n <= 17; n++) {
+      String t = 'a' * n;
+      for (List<Map<String, dynamic>> got in <List<Map<String, dynamic>>>[
+        await rows("SELECT repeat('a', $n) AS t, repeat('b', 233) AS u"),
+        ...await plainRows(
+          "SELECT repeat('a', $n) AS t, repeat('b', 233) AS u",
+        ),
+      ]) {
+        expect(got.single['t'], t, reason: '$n');
+        expect(got.single['u'], long, reason: '$n');
+      }
+    }
+  });
+
   test('keys is a live view, and a change while iterating throws', () async {
     const String sql = 'SELECT 1 AS a, 2 AS b, 3 AS c';
     Map<String, dynamic> row = (await rows(sql)).single;
