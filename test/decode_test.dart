@@ -122,6 +122,20 @@ void main() {
     }
   });
 
+  test('text: a non-ASCII character at each place, 8 bytes at a time', () {
+    // the ASCII check reads 8 bytes at a time, then the rest one by one
+    for (int n = 0; n <= 20; n++) {
+      for (int at = -1; at < n; at++) {
+        String t = String.fromCharCodes(
+          List<int>.generate(n, (int i) => i == at ? 0xE9 : 0x61 + i % 26),
+        );
+        // also a view that does not start at byte 0 of its buffer
+        Uint8List b = utf8.encode('xyz$t');
+        expect(decodeValue(25, Uint8List.sublistView(b, 3)), t, reason: t);
+      }
+    }
+  });
+
   test('bad json still throws', () {
     for (String doc in <String>[
       '[1,]',

@@ -1131,9 +1131,17 @@ class _Link {
   static const String _hex = '0123456789abcdef';
 
   /// The UTF-8 text in `b[at..end]`. ASCII text skips the decoder
-  /// object that each `utf8.decoder.convert` call makes.
-  static String _textOf(Uint8List b, int at, int end) {
-    for (int i = at; i < end; i++) {
+  /// object that each `utf8.decoder.convert` call makes. [d] views [b]:
+  /// the check reads 8 bytes at a time, so the check of a long ASCII
+  /// text costs little next to the copy.
+  static String _textOf(Uint8List b, ByteData d, int at, int end) {
+    int i = at;
+    for (int last = end - 8; i <= last; i += 8) {
+      if (d.getUint64(i, Endian.little) & 0x8080808080808080 != 0) {
+        return utf8.decoder.convert(b, at, end);
+      }
+    }
+    for (; i < end; i++) {
       if (b[i] >= 0x80) return utf8.decoder.convert(b, at, end);
     }
     return String.fromCharCodes(b, at, end);
@@ -1164,7 +1172,7 @@ class _Link {
       case 21: // int2
         return d.getInt16(at);
       case 25 || 1043 || 19 || 1042: // text, varchar, name, bpchar
-        return _textOf(b, at, at + len);
+        return _textOf(b, d, at, at + len);
       case 701: // float8
         return d.getFloat64(at);
       case 700: // float4
