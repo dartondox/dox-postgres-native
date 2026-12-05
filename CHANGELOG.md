@@ -1,3 +1,7 @@
+## Unreleased
+
+- Faster: the driver reads a text value 8 bytes at a time when it looks for bytes that are not ASCII. On the rows of the HttpArena fortunes test (201 rows), this check goes from 32.6 µs to 20.5 µs. The values that a query gives do not change.
+
 ## 3.2.4
 
 - Security: `ctutils` 0.4.4 (was 0.4.3, RUSTSEC-2026-0385). The old version did not compare in constant time. The driver uses it only through the SCRAM login (`hmac`, `sha2`). The risk was low.
