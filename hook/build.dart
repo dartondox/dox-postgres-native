@@ -47,7 +47,7 @@ const Map<String, String> _sha256 = <String, String>{
   'dox_postgres_native-macos-x64.dylib':
       'e63bffdf855c13430a85ef942c8ab712f8cd2459f7df3841deb78d50080eb54a',
   'dox_postgres_native-windows-x64.dll':
-      '06fa6ff4d871e76855aabf27410f72aa6b39a65194b377d11cee9061a0e6f0c8',
+      'aef62b8c400e5e7bc3e9a9868a5feb624a8bb174592a530473fabdbd42137735',
 };
 
 void main(List<String> args) async {
