@@ -1,94 +1,5 @@
 part of '../pool.dart';
 
-/// One request, from the call of the app to its answer.
-final class _Request {
-  _Request(this.kind, this.done, this.sql, this.fast);
-
-  static const int isQuery = 0;
-  static const int isBegin = 1;
-  static const int isCommit = 2;
-  static const int isRollback = 3;
-
-  final int kind;
-
-  /// null: nobody waits for it
-  final Completer<Object?>? done;
-  final ParsedSql sql;
-
-  /// the rows are [PgNativeRow]s, not plain maps
-  final bool fast;
-
-  /// when it came
-  int at = 0;
-
-  /// the next request on the same connection
-  _Request? next;
-
-  /// The formats and values of its Bind message: for a request that waits,
-  /// and for the second try. Null when it was not encoded yet.
-  Uint8List? tail;
-
-  /// Per parameter 1 for `bytea`, else 0. Null when all are 0, as in most
-  /// queries.
-  Uint8List? binary;
-
-  /// a begin: the id of its transaction
-  int tx = 0;
-
-  /// its statement, null for the unnamed one
-  _Stmt? stmt;
-
-  /// it sent the Parse of its statement
-  bool parsing = false;
-
-  /// the server refused its old statement: send it once more
-  bool again = false;
-
-  /// from its own RowDescription, or of its statement
-  _Columns? columns;
-  List<PgNativeRow>? rows;
-  List<Map<String, dynamic>>? maps;
-  Object? error;
-  StackTrace? stack;
-
-  static Uint8List? binaryOf(List<Object?> values) {
-    Uint8List? binary;
-    for (int i = 0; i < values.length; i++) {
-      if (values[i] is Uint8List) {
-        (binary ??= Uint8List(values.length))[i] = 1;
-      }
-    }
-    return binary;
-  }
-
-  /// Fails it before it was counted.
-  void refuse(Object error) => done?.completeError(error);
-
-  void fail(Object error, [StackTrace? stack]) {
-    done?.completeError(error, stack);
-    _Engine.instance.less();
-  }
-
-  void complete() {
-    if (kind == isBegin) {
-      done?.complete(tx);
-    } else if (kind != isQuery) {
-      done?.complete(null);
-    } else {
-      _Columns? columns = this.columns ?? stmt?.columns;
-      if (columns == null) {
-        return fail(PgException('dox_postgres_native: no columns'));
-      }
-      done?.complete(
-        fast
-            ? PgNativeRows._(columns.names, rows ?? <PgNativeRow>[])
-            : PgNativeResult(columns.names, maps ?? <Map<String, dynamic>>[]),
-      );
-    }
-    _Engine.instance.less();
-  }
-}
-
 /// A prepared statement of one connection.
 final class _Stmt {
   _Stmt(this.key, this.sql, this.binary, this.name);
@@ -139,13 +50,19 @@ final class _Broken implements Exception {
 /// their answers. Each one ends with its own Sync, so an error fails only
 /// that query. A statement is prepared once (Parse and Describe), later uses
 /// send only Bind and Execute. All result columns are binary.
+///
+/// A [_Solo] request is never pipelined with another one: it waits until the
+/// ones before it are done, and the ones after it wait for its end.
 final class _Conn extends _ParamWriter {
   _Conn(this.pool) : _login = Login(pool.config);
 
+  // The steps, in their order. [asking]: the server says if it has TLS.
   static const int dialing = 0;
-  static const int greeting = 1;
-  static const int ready = 2;
-  static const int closed = 3;
+  static const int asking = 1;
+  static const int shaking = 2;
+  static const int greeting = 3;
+  static const int ready = 4;
+  static const int closed = 5;
 
   /// connect and login, in microseconds
   static const int _connectTime = 15000000;
@@ -153,6 +70,11 @@ final class _Conn extends _ParamWriter {
   /// Most statements of one connection. For a new one over that, the one
   /// used longest ago is closed.
   static const int _maxStmts = 512;
+
+  /// A query can be in the socket of the server, not read yet, when its
+  /// CancelRequest comes. Then the server ignores the cancel. So while the
+  /// query still runs, the cancel is sent again after this long.
+  static const int _cancelAgain = 50000;
 
   final _Pool pool;
   final Login _login;
@@ -168,11 +90,27 @@ final class _Conn extends _ParamWriter {
   List<InternetAddress> _addresses = const <InternetAddress>[];
   int _address = 0;
 
+  /// null: plain text
+  _Secure? _tls;
+
+  /// see [_Ssl.learn]
+  bool _learned = false;
+
+  /// the process id and the secret of the server, for a CancelRequest
+  Uint8List? _key;
+
   /// the id of the transaction that owns this connection, or 0
   int tx = 0;
 
-  /// the time of the last answer in a transaction
+  /// The time of the last answer. Only in a transaction and with an idle
+  /// timeout.
   int _last = 0;
+
+  /// when it was ready
+  int _born = 0;
+
+  /// Over the greatest age: it takes no new request, and closes when it is free.
+  bool _old = false;
 
   /// in the list of connections to flush
   bool dirty = false;
@@ -187,8 +125,25 @@ final class _Conn extends _ParamWriter {
   _Request? _head;
   _Request? _newest;
 
-  /// the requests that wait for the login
+  /// The requests that wait: for the login, for a [_Solo] one before them, or
+  /// for a cancel. A [_Solo] one always comes here first.
   List<_Request> _early = <_Request>[];
+
+  /// the request that has the connection for itself now
+  _Solo? _solo;
+
+  /// A CancelRequest is on the way. Until its end, no other query runs here: it
+  /// would stop that one.
+  bool _cancelling = false;
+
+  /// when the last one was sent
+  int _cancelAt = 0;
+
+  /// New requests go to [_early].
+  bool holds = true;
+
+  /// The pool gives it no new request, see [_Pool.pick].
+  bool alone = false;
 
   /// requests with no answer
   int load = 0;
@@ -207,8 +162,25 @@ final class _Conn extends _ParamWriter {
     // the pool can be closed already
     if (state != dialing) return;
     LoginConfig config = pool.config;
+    _born = Timeline.now;
     _until = Timeline.now + _connectTime;
     _Engine.instance.dueAt(_until);
+    if (config.host.startsWith('/')) {
+      if (c.isWindows) {
+        return lost(
+          PgException(
+            'dox_postgres_native: Unix sockets do not work on this platform',
+          ),
+        );
+      }
+      _addresses = <InternetAddress>[
+        InternetAddress(
+          '${config.host}/.s.PGSQL.${config.port}',
+          type: InternetAddressType.unix,
+        ),
+      ];
+      return _dial('no address');
+    }
     try {
       InternetAddress? address = InternetAddress.tryParse(config.host);
       _addresses = address != null
@@ -226,12 +198,22 @@ final class _Conn extends _ParamWriter {
     _Engine engine = _Engine.instance;
     while (_address < _addresses.length) {
       InternetAddress address = _addresses[_address++];
-      int fd = c.dialSocket(address.rawAddress);
+      bool unix = address.type == InternetAddressType.unix;
+      int fd = unix
+          ? c.streamSocket(c.afUnix)
+          : c.dialSocket(address.rawAddress);
       if (fd < 0) {
         why = c.errorText(c.callError());
         continue;
       }
-      if (!c.connect(fd, address.rawAddress, pool.config.port)) {
+      if (unix) {
+        int error = c.connectTo(fd, _unixName(address.address));
+        if (error != 0) {
+          why = c.errorText(error);
+          c.closeSocket(fd);
+          continue;
+        }
+      } else if (!c.connect(fd, address.rawAddress, pool.config.port)) {
         why = 'can not connect to ${address.address}';
         c.closeSocket(fd);
         continue;
@@ -247,6 +229,14 @@ final class _Conn extends _ParamWriter {
     lost(pool.config.error(why));
   }
 
+  /// The `struct sockaddr_un` of [path]. The OS says when it is too long.
+  static Uint8List _unixName(String path) {
+    Uint8List bytes = utf8.encode(path);
+    Uint8List out = Uint8List(bytes.length + 3)..setAll(2, bytes);
+    c.setFamily(ByteData.sublistView(out), c.afUnix, min(out.length, 255));
+    return out;
+  }
+
   void _dialed(int events) {
     int error = c.socketError(_fd);
     int up = error != 0 ? -1 : c.dialState(_fd, events);
@@ -255,19 +245,248 @@ final class _Conn extends _ParamWriter {
       _closeSocket();
       return _dial(error != 0 ? c.errorText(error) : 'the connect failed');
     }
-    state = greeting;
     _Engine.instance.poller.set(_fd, c.epollIn, use: use);
+    // no TLS on a Unix socket
+    if (pool.ssl != null && !pool.config.host.startsWith('/')) {
+      state = asking;
+      _bytes(_sslRequest);
+      _Engine.instance.touch(this);
+    } else {
+      _startup();
+    }
+  }
+
+  void _startup() {
+    state = greeting;
     _bytes(_login.startup());
     _Engine.instance.touch(this);
+  }
+
+  // ---- TLS ----
+
+  static final Uint8List _sslRequest = Uint8List.fromList(const <int>[
+    0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f, //
+  ]);
+
+  /// The one byte that answers the [_sslRequest].
+  void _sslAnswer() {
+    Uint8List b = Uint8List(2);
+    int count = c.recv(_fd, b, b.length);
+    if (count < 0) {
+      int error = c.errno();
+      if (c.isWait(error)) return;
+      return lost(_talkError(error));
+    }
+    if (count == 0) return lost(PgException('connection closed'));
+    if (count > 1) {
+      // someone in the middle
+      return lost(
+        pool.config.error('the server sent data before the TLS handshake'),
+      );
+    }
+    _Ssl ssl = pool.ssl!;
+    switch (b[0]) {
+      case 0x53: // S
+        try {
+          _tls = _Secure(
+            Tls.client(ssl.context, ssl.name.name, ip: ssl.name.ip, asks: true),
+            _fd,
+          );
+        } on TlsException catch (e) {
+          return lost(pool.config.tlsError(e.message));
+        }
+        state = shaking;
+        _shake();
+      case 0x4e when ssl.required: // N
+        lost(pool.config.tlsError('server does not support TLS'));
+      case 0x4e:
+        _startup();
+      default:
+        lost(pool.config.error('bad answer to the SSLRequest'));
+    }
+  }
+
+  void _shake() {
+    _Secure secure = _tls!;
+    Tls tls = secure.tls;
+    while (true) {
+      switch (secure.shake()) {
+        case Tls.wait:
+          // some records can wait for the socket
+          return _Engine.instance.touch(this);
+        case Tls.ask when !pool.ssl!.checks:
+          tls.accept(true);
+          secure.judged();
+        case Tls.ask:
+          return _refused(tls.verifyError);
+        case Tls.evaluate:
+          tls.evaluated().then(_judged, onError: _notJudged);
+          return;
+        case Tls.closed:
+          return lost(pool.config.tlsError('connection closed'));
+        case Tls.failed:
+          return lost(
+            pool.config.tlsError(
+              _Ssl.why(tls.verifyError, tls.failure.message),
+            ),
+          );
+        default:
+          _startup();
+          // no event says it
+          if (secure.pending) _read();
+          return;
+      }
+    }
+  }
+
+  /// The system checked the certificate.
+  void _judged(int error) {
+    if (state != shaking) return;
+    if (error != 0) return _refused(error);
+    _Secure secure = _tls!;
+    secure.tls.judge(0);
+    secure.judged();
+    try {
+      _shake();
+    } on _Broken catch (e) {
+      lost(e.error);
+    }
+  }
+
+  void _notJudged(Object error) => lost(pool.config.tlsError(error));
+
+  /// The certificate is bad.
+  void _refused(int error) {
+    if (!_learned && pool.ssl!.learn(error, _tls!.tls.certificate)) {
+      _learned = true;
+      _closeSocket();
+      _reset();
+      _blocked = false;
+      state = dialing;
+      _address--;
+      return _dial('no address');
+    }
+    lost(pool.config.tlsError(_Ssl.why(error, 'bad certificate ($error)')));
   }
 
   // ---- requests ----
 
   /// Takes a request that has its [_Request.tail], or needs none.
   void add(_Request request) {
-    if (state == ready) return write(request, const <Object?>[]);
+    bool solo = request is _Solo;
+    if (!holds && !solo) return write(request, const <Object?>[]);
+    if (solo) request.conn = this;
     _early.add(request);
     load++;
+    _update();
+    // a cancel in this turn still finds it in [_early]
+    if (state == ready) _Engine.instance.touch(this);
+  }
+
+  void _update() {
+    bool busy = _cancelling || _solo != null;
+    holds = state != ready || busy || _early.isNotEmpty;
+    alone = _old || busy || _early.isNotEmpty && _early.first is _Solo;
+  }
+
+  /// Writes the requests that wait, as far as they can go now.
+  void proceed() {
+    if (state != ready) return;
+    int count = 0;
+    while (count < _early.length && _solo == null && !_cancelling) {
+      _Request request = _early[count];
+      if (request is _Solo && _head != null) break;
+      count++;
+      load--;
+      write(request, const <Object?>[]);
+      _Engine.instance.dueAt(request.at + pool.timeout);
+    }
+    _early.removeRange(0, count);
+    _update();
+  }
+
+  /// After a request left it with no message of the server.
+  void _freed() {
+    if (pool.retires && load == 0 && tx == 0) _rest();
+    pool.settle();
+  }
+
+  /// It is free, and the pool has a limit for its time.
+  void _rest() {
+    if (state != ready || _cancelling) return;
+    if (_old) return close();
+    if (pool.idle != 0) _Engine.instance.dueAt(_last + pool.idle);
+  }
+
+  // ---- streams and cancels ----
+
+  void more(_Solo request) {
+    if (request.phase != _Solo.suspended) return;
+    request
+      ..phase = _Solo.running
+      ..at = Timeline.now;
+    _execute(request.chunk);
+    _Engine.instance.touch(this);
+  }
+
+  /// Execute of the unnamed portal for [rows] rows, and Flush.
+  void _execute(int rows) {
+    int at = _begins(0x45); // E
+    _ensure(10);
+    _out[_len++] = 0;
+    _outData.setUint32(_len, rows);
+    _len += 4;
+    _ends(at);
+    _ends(_begins(0x48)); // H
+  }
+
+  /// Ends the portal of a stream.
+  void _sync(_Solo request) {
+    request.phase = _Solo.syncing;
+    _ends(_begins(0x53)); // S
+    _Engine.instance.touch(this);
+  }
+
+  /// See [_Solo.cancel].
+  void cancel(_Solo request, bool soft) {
+    if (_early.remove(request)) {
+      load--;
+      proceed();
+      request.fail(PgQueryCancelledException());
+      return _freed();
+    }
+    request.cancelled = true;
+    if (soft && tx != 0) request.quiet = true;
+    if (request.phase == _Solo.suspended) {
+      _sync(request);
+    } else if (request.wantsCancel) {
+      _sendCancel();
+    }
+  }
+
+  void _sendCancel() {
+    if (_cancelling) return; // [_cancelSent] looks again
+    _cancelling = true;
+    _cancelAt = Timeline.now;
+    _update();
+    _stop().then(_cancelSent);
+  }
+
+  /// Sends a CancelRequest for the query that runs.
+  Future<void> _stop() {
+    Uint8List? key = _key;
+    if (key == null) return Future<void>.value();
+    return _CancelRequest.send(_addresses[_address - 1], pool.config.port, key);
+  }
+
+  void _cancelSent(void _) {
+    _cancelling = false;
+    if (state == closed) return;
+    if (_solo?.wantsCancel ?? false) {
+      return _Engine.instance.dueAt(_cancelAt + _cancelAgain);
+    }
+    proceed();
+    _freed();
   }
 
   /// Writes [request] to the buffer. [values]: used when it has no tail.
@@ -290,6 +509,7 @@ final class _Conn extends _ParamWriter {
       last.next = request;
     }
     _newest = request;
+    if (request is _Solo) _solo = request;
     load++;
     _Engine.instance.touch(this);
   }
@@ -361,7 +581,11 @@ final class _Conn extends _ParamWriter {
         request.tail = _out.sublist(at, _len);
       }
       _ends(bind);
-      _bytes(_run);
+      if (request is _Solo && request.chunk > 0) {
+        _execute(request.chunk);
+      } else {
+        _bytes(_run);
+      }
     } on Object {
       // a bad value: nothing of this request is sent
       _len = start;
@@ -431,6 +655,8 @@ final class _Conn extends _ParamWriter {
   /// writable.
   void flush() {
     if (state == closed || state == dialing) return;
+    _Secure? tls = _tls;
+    if (tls != null) return _flushTls(tls);
     while (_sent < _len) {
       int count = c.sendPart(_fd, Uint8List.sublistView(_out, _sent, _len));
       if (count < 0) {
@@ -450,7 +676,25 @@ final class _Conn extends _ParamWriter {
       _len -= _sent;
       _sent = 0;
     }
-    if (blocked == _blocked) return;
+    if (blocked != _blocked) _setBlocked(blocked);
+  }
+
+  void _flushTls(_Secure tls) {
+    bool sent;
+    try {
+      sent = tls.send();
+      if (sent && _len > 0) {
+        tls.write(Uint8List.sublistView(_out, 0, _len));
+        _reset();
+        sent = tls.send();
+      }
+    } on _Broken catch (e) {
+      return lost(e.error);
+    }
+    if (sent == _blocked) _setBlocked(!sent);
+  }
+
+  void _setBlocked(bool blocked) {
     _blocked = blocked;
     int events = blocked ? c.epollIn | c.epollOut : c.epollIn;
     _Engine.instance.poller.set(_fd, events, use: use);
@@ -482,7 +726,13 @@ final class _Conn extends _ParamWriter {
   int _at = 0;
 
   void onEvents(int events) {
-    if (state == dialing) return _dialed(events);
+    if (state < greeting) {
+      return switch (state) {
+        dialing => _dialed(events),
+        asking => _sslAnswer(),
+        _ => _shake(),
+      };
+    }
     if (events & ~c.epollOut != 0) _read();
     if (events & c.epollOut != 0) flush();
   }
@@ -491,6 +741,7 @@ final class _Conn extends _ParamWriter {
     _Engine engine = _Engine.instance;
     Uint8List b = engine.buffer;
     ByteData d = engine.data;
+    _Secure? tls = _tls;
     int filled = _heldLen;
     ByteData? own = _own;
     if (own != null) {
@@ -499,14 +750,13 @@ final class _Conn extends _ParamWriter {
     } else if (filled > 0) {
       b.setRange(0, filled, _held!);
     }
-    for (int i = 0; i < _maxReads; i++) {
+    // no event says that TLS has more, so it goes on until it has none
+    for (int i = 0; i < _maxReads || tls != null && tls.pending; i++) {
       int room = b.length - filled;
-      int count = c.recv(
-        _fd,
-        filled == 0 ? b : Uint8List.sublistView(b, filled),
-        room,
-      );
+      Uint8List free = filled == 0 ? b : Uint8List.sublistView(b, filled);
+      int count = tls == null ? c.recv(_fd, free, room) : tls.recv(free, room);
       if (count < 0) {
+        if (count == _Secure.wait) break;
         int error = c.errno();
         if (c.isWait(error)) break;
         return lost(_talkError(error));
@@ -536,7 +786,7 @@ final class _Conn extends _ParamWriter {
         _held = _own = null;
       }
       // a short read took all there was
-      if (count < room) break;
+      if (count < room && (tls == null || !tls.pending)) break;
     }
     _heldLen = filled;
     if (_own == null && filled > 0) {
@@ -575,6 +825,7 @@ final class _Conn extends _ParamWriter {
         }
       }
     }
+    if (pool.retires && load == 0 && tx == 0) _rest();
     if (pool.queue.isNotEmpty || pool.closed) pool.settle();
     return state != closed;
   }
@@ -609,15 +860,14 @@ final class _Conn extends _ParamWriter {
           }
         case 0x45: // E
           throw _Broken(_serverError(b, at + 5, next));
+        case 0x4b: // K
+          if (next - at < 13) _Broken.badMessage();
+          _key = b.sublist(at + 5, next);
         case 0x5a: // Z
           state = ready;
           _last = _Engine.instance.now;
-          List<_Request> early = _early;
-          _early = <_Request>[];
-          load -= early.length;
-          for (_Request request in early) {
-            write(request, const <Object?>[]);
-          }
+          if (pool.maxAge != 0) _Engine.instance.dueAt(_born + pool.maxAge);
+          proceed();
       }
     }
   }
@@ -647,12 +897,22 @@ final class _Conn extends _ParamWriter {
           if (request.error == null) _row(request, b, d, at, next);
         case 0x43: // C
           if (_isDdl(b, at, next)) pool.schema++;
+          if (request is _Solo) _lastRows(request);
+        case 0x49: // I, an empty query
+          if (request is _Solo) _lastRows(request);
+        case 0x73 when request is _Solo && request.chunk > 0: // s
+          if (request.cancelled || request.error != null) {
+            _sync(request);
+          } else {
+            request.suspend();
+          }
         case 0x5a: // Z
           _head = request.next;
           if (_head == null) _newest = null;
           request.next = null;
           load--;
           _finish(request, at < next && b[at] == 0x49); // I
+          if (holds && _head == null) proceed();
         case 0x54: // T
           _describe(request, b, d, at, next);
         case 0x6e: // n, no columns
@@ -665,12 +925,27 @@ final class _Conn extends _ParamWriter {
     }
   }
 
+  /// The portal of a stream has no more rows.
+  void _lastRows(_Solo request) {
+    if (request.chunk > 0 && request.isRunning) _sync(request);
+  }
+
   /// [idle]: the server is in no transaction.
   void _finish(_Request request, bool idle) {
-    if (tx != 0) _last = _Engine.instance.now;
+    if (tx != 0 || pool.idle != 0) _last = _Engine.instance.now;
     Object? error = request.error;
+    bool again = request.again;
+    if (request is _Solo) {
+      _solo = null;
+      // a query that ended before its cancel keeps its result
+      if (request.cancelled && (error != null || request.chunk > 0)) {
+        return request.fail(PgQueryCancelledException());
+      }
+      if (request.given) again = false;
+      request.phase = _Solo.running;
+    }
     if (error == null) return request.complete();
-    if (request.again && request.stmt != null && idle) {
+    if (again && request.stmt != null && idle) {
       request
         ..error = null
         ..stack = null
@@ -707,6 +982,10 @@ final class _Conn extends _ParamWriter {
       if (old && !request.parsing) request.again = true;
     }
     request.error ??= error;
+    // a stream sent no Sync: the server skips all until it comes
+    if (request is _Solo && request.chunk > 0 && !request.isSyncing) {
+      _sync(request);
+    }
   }
 
   static PgServerException _serverError(Uint8List b, int at, int end) {
@@ -851,24 +1130,52 @@ final class _Conn extends _ParamWriter {
       lost(pool.config.error('connection timed out'));
       return _Engine._never;
     }
-    _Request? first = _head;
-    if (first == null && tx == 0) return _Engine._never;
-    int at = (first == null ? _last : first.at) + pool.timeout;
-    if (now < at) return at;
-    if (first != null) {
-      lost(pool.timedOut());
-      return _Engine._never;
+    int next = _Engine._never;
+    if (pool.maxAge != 0 && !_old) {
+      next = _born + pool.maxAge;
+      if (now >= next) {
+        _old = true;
+        next = _Engine._never;
+        _update();
+      }
     }
-    // The app did not end its transaction in time.
-    engine.forget(this);
-    _Request request = _Request(
-      _Request.isRollback,
-      null,
-      ParsedSql.none,
-      false,
-    );
-    write(request, const <Object?>[]);
-    engine._count(request, pool);
+    _Request? first = _head;
+    if (first != null) {
+      int at = first.at + pool.timeout;
+      if (now >= at) {
+        // else the query runs on in the server
+        if (first is! _Solo || first.isRunning) _stop();
+        lost(pool.timedOut());
+        return _Engine._never;
+      }
+      if (!_cancelling && (_solo?.wantsCancel ?? false)) {
+        if (now >= _cancelAt + _cancelAgain) {
+          _sendCancel();
+        } else {
+          next = min(next, _cancelAt + _cancelAgain);
+        }
+      }
+      return min(next, at);
+    }
+    if (load != 0 || _cancelling) return next;
+    if (tx != 0) {
+      int at = _last + pool.timeout;
+      if (now < at) return min(next, at);
+      // The app did not end its transaction in time.
+      engine.forget(this);
+      _Request request = _Request(
+        _Request.isRollback,
+        null,
+        ParsedSql.none,
+        false,
+      );
+      write(request, const <Object?>[]);
+      engine._count(request, pool);
+      return next;
+    }
+    int rested = pool.idle == 0 ? _Engine._never : _last + pool.idle;
+    if (!_old && now < rested) return min(next, rested);
+    close();
     return _Engine._never;
   }
 
@@ -897,6 +1204,7 @@ final class _Conn extends _ParamWriter {
     _Engine.instance.forget(this);
     _head = _newest = null;
     _early = <_Request>[];
+    _solo = null;
     _held = _own = null;
     load = 0;
   }
@@ -907,6 +1215,8 @@ final class _Conn extends _ParamWriter {
     _Engine.instance.conns.remove(_fd);
     c.closeSocket(_fd);
     _fd = -1;
+    _tls?.tls.close();
+    _tls = null;
   }
 }
 

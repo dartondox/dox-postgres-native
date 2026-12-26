@@ -4,7 +4,7 @@ import 'dart:isolate';
 import 'dart:math';
 
 import 'package:dox_postgres_native/dox_postgres_native.dart';
-import 'package:dox_postgres_native/src/bindings.dart';
+import 'package:dox_postgres_native/src/pool.dart' show debugSetTimeout;
 import 'package:test/test.dart';
 
 // Postgres like in CI. DB_PORT=5472 dart test, for another port.
@@ -384,7 +384,7 @@ void main() {
   test('timeouts: a slow query, and an idle transaction', () async {
     String app = 'dpg_timeout_$pid';
     PgNativePool pool = openPool(app, 2);
-    dpgSetTimeout(pool.handle, 500);
+    debugSetTimeout(pool.handle, const Duration(milliseconds: 500));
     await expectLater(
       pool.query('SELECT pg_sleep(3)'),
       throwsA(
@@ -395,6 +395,14 @@ void main() {
         ),
       ),
     );
+    // the server stopped it too, it does not sleep the 3 s
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    PgNativeResult asleep = await watcher.query(
+      'SELECT count(*) AS n FROM pg_stat_activity WHERE application_name = @a '
+      "AND state = 'active'",
+      parameters: <String, String>{'a': app},
+    );
+    expect(asleep.rows.single['n'], 0);
     // its connection closed: a new one works
     expect((await pool.query('SELECT 1 AS n')).rows.single['n'], 1);
     int tx = await pool.begin();

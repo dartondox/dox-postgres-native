@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:dox_postgres_native/src/exceptions.dart';
+import 'package:saslprep/saslprep.dart';
 
 /// Where to connect, and as who.
 class LoginConfig {
@@ -26,6 +27,9 @@ class LoginConfig {
       if (text != null && text.contains('\x00')) {
         throw ArgumentError('dox_postgres_native: bad connection config');
       }
+    }
+    if (port < 0 || port > 0xffff) {
+      throw ArgumentError.value(port, 'port', 'Must be 0 to 65535');
     }
   }
 
@@ -57,6 +61,26 @@ class LoginConfig {
   /// Never the password.
   PgException error(Object why) =>
       PgException('error connecting to server at "$host", port $port: $why');
+
+  /// A failed TLS handshake, like [error].
+  PgException tlsError(Object why) => PgException(
+    'error performing TLS handshake with server at "$host", port $port: $why',
+  );
+
+  /// The password for SCRAM: normalized (SASLprep), as the server did it with
+  /// the text of CREATE ROLE. One that SASLprep does not allow stays as it is,
+  /// also in the server.
+  Uint8List _scramPassword() {
+    Uint8List raw = utf8.encode(password);
+    // ASCII never changes
+    if (raw.length == password.length) return raw;
+    try {
+      String text = Saslprep.saslprep(password);
+      return text.isEmpty ? raw : utf8.encode(text);
+    } on Object {
+      return raw;
+    }
+  }
 }
 
 /// The login of one connection: trust, a clear text password, MD5 or
@@ -237,12 +261,10 @@ class Login {
       Uint8List.fromList(Hmac(sha256, key).convert(data).bytes);
 
   /// PBKDF2 with one block.
-  // ponytail: no SASLprep. A password with characters that Unicode NFKC
-  // changes does not work; the Dart SDK has no NFKC.
   List<int> _saltedPassword(List<int> salt, int rounds) {
     String key = '$rounds ${base64.encode(salt)}';
     if (_config._saltedFor == key) return _config._salted;
-    Hmac hmac = Hmac(sha256, utf8.encode(_config.password));
+    Hmac hmac = Hmac(sha256, _config._scramPassword());
     List<int> last = hmac.convert(<int>[...salt, 0, 0, 0, 1]).bytes;
     Uint8List out = Uint8List.fromList(last);
     for (int round = 1; round < rounds; round++) {

@@ -2,12 +2,21 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:developer' show Timeline;
-import 'dart:io' show InternetAddress;
+import 'dart:io'
+    show
+        File,
+        FileSystemException,
+        InternetAddress,
+        InternetAddressType,
+        Socket,
+        TlsException,
+        X509Certificate;
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dox_io/libc.dart' as c;
 import 'package:dox_io/poller.dart';
+import 'package:dox_io/tls.dart';
 import 'package:dox_io/waker.dart';
 import 'package:dox_postgres_native/src/engine/login.dart';
 import 'package:dox_postgres_native/src/exceptions.dart';
@@ -16,6 +25,8 @@ import 'package:dox_postgres_native/src/sql.dart';
 part 'engine/connection.dart';
 part 'engine/engine.dart';
 part 'engine/param_writer.dart';
+part 'engine/request.dart';
+part 'engine/tls.dart';
 
 /// The rows of one query. Values are Dart types: `int`, `double`, `bool`,
 /// `String` (also for `numeric`, `uuid` and `time`), `DateTime` in UTC,
@@ -56,12 +67,20 @@ final class PgNativeRows extends PgNativeResult {
 class PgCancelToken {
   bool _cancelled = false;
 
+  /// the requests of this token with no answer yet
+  final List<_Solo> _requests = <_Solo>[];
+
   /// true after [cancel]
   bool get isCancelled => _cancelled;
 
   /// Cancels the queries of this token. Calling it again does nothing.
   void cancel() {
+    if (_cancelled) return;
     _cancelled = true;
+    // a copy: each one leaves the list
+    for (_Solo request in _requests.toList()) {
+      request.cancel();
+    }
   }
 }
 
@@ -97,11 +116,7 @@ class PgNativePool {
   /// Why this pool takes no request now.
   Object _refusal(PgCancelToken? token) {
     if (_closed) return StateError('PgNativePool is closed');
-    if (token != null) {
-      return token.isCancelled
-          ? PgQueryCancelledException()
-          : UnsupportedError('dox_postgres_native: no cancel tokens yet');
-    }
+    if (token != null && token._cancelled) return PgQueryCancelledException();
     return _Engine.instance.owns(handle)
         ? PgException('the pool is closed')
         : UnsupportedError(
@@ -193,10 +208,6 @@ class PgNativePool {
         'Must be disable, prefer, require, verify-ca or verify-full',
       );
     }
-    if (sslMode != 'disable') throw _notYet('TLS');
-    if (maxConnectionAge != null) throw _notYet('maxConnectionAge');
-    if (idleTimeout != null) throw _notYet('idleTimeout');
-    if (host.startsWith('/')) throw _notYet('a Unix socket');
     if (!isAvailable) {
       throw UnsupportedError(
         'dox_postgres_native is not available: $loadError',
@@ -216,12 +227,13 @@ class PgNativePool {
         ),
         maxConnections,
         requestTimeout.inMicroseconds,
+        maxConnectionAge?.inMicroseconds ?? 0,
+        idleTimeout?.inMicroseconds ?? 0,
+        sslMode,
+        sslRootCert ?? '',
       ),
     );
   }
-
-  static UnsupportedError _notYet(String what) =>
-      UnsupportedError('dox_postgres_native: $what is not supported yet');
 
   /// Makes a pool from a url like
   /// `postgres://user:password@host:5432/database?sslmode=require`.
@@ -301,23 +313,24 @@ class PgNativePool {
         : ParsedSql.named(sql);
     List<Object?> values = parsed.bind(parameters);
     _Pool? pool = _pool;
-    if (_closed || pool == null || cancelToken != null) {
+    if (_closed || pool == null || (cancelToken?._cancelled ?? false)) {
       return Future<R>.error(_refusal(cancelToken));
     }
-    if (parsed.hasZero) {
-      return Future<R>.error(
-        PgException('dox_postgres_native: the sql has a zero byte'),
-      );
-    }
+    if (parsed.hasZero) return Future<R>.error(_zeroByte());
     Completer<R> done = Completer<R>();
     _Engine.instance.query(
       pool,
-      _Request(_Request.isQuery, done, parsed, fast),
+      cancelToken == null
+          ? _Request(_Request.isQuery, done, parsed, fast)
+          : _Solo(done, parsed, fast, pool, cancelToken, null, 0),
       values,
       transaction,
     );
     return done.future;
   }
+
+  static PgException _zeroByte() =>
+      PgException('dox_postgres_native: the sql has a zero byte');
 
   /// Runs [sql] and gives its rows in chunks of up to [chunkSize] rows.
   /// Each chunk has the same columns and row maps as [query]. Use it for a
@@ -341,7 +354,39 @@ class PgNativePool {
     int transaction = 0,
     int chunkSize = 1000,
     PgCancelToken? cancelToken,
-  }) => throw _notYet('stream');
+  }) => _stream<PgNativeResult>(
+    sql,
+    parameters,
+    transaction,
+    chunkSize,
+    cancelToken,
+    false,
+  );
+
+  Stream<R> _stream<R extends PgNativeResult>(
+    String sql,
+    Object? parameters,
+    int transaction,
+    int chunkSize,
+    PgCancelToken? cancelToken,
+    bool fast,
+  ) {
+    if (chunkSize < 1 || chunkSize > 0x7fffffff) {
+      throw ArgumentError.value(chunkSize, 'chunkSize', 'Must be at least 1');
+    }
+    ParsedSql parsed = parameters is List
+        ? ParsedSql.direct(sql)
+        : ParsedSql.named(sql);
+    return _RowStream<R>(
+      this,
+      transaction,
+      parsed,
+      parsed.bind(parameters),
+      chunkSize,
+      cancelToken,
+      fast,
+    ).controller.stream;
+  }
 
   /// Starts a transaction on one connection. Use its id as `transaction`
   /// of [query], then [commit] or [rollback] it.
@@ -407,7 +452,14 @@ extension PgNativePoolRows on PgNativePool {
     int transaction = 0,
     int chunkSize = 1000,
     PgCancelToken? cancelToken,
-  }) => throw PgNativePool._notYet('streamRows');
+  }) => _stream<PgNativeRows>(
+    sql,
+    parameters,
+    transaction,
+    chunkSize,
+    cancelToken,
+    true,
+  );
 }
 
 /// The Dart values of the binary values of a row.
@@ -1008,3 +1060,8 @@ Object? decodeValue(int oid, Uint8List bytes) =>
 /// result keeps.
 List<Object?> debugRowValues(Map<String, dynamic> row) =>
     (row as PgNativeRow)._values;
+
+/// For tests only (not exported by the package): the request and transaction
+/// timeout of the pool [handle].
+void debugSetTimeout(int handle, Duration timeout) =>
+    _Engine.instance.find(handle)!.timeout = timeout.inMicroseconds;

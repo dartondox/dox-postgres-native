@@ -12,6 +12,7 @@ dependencies:
   crypto: ^3.0.7
   dox_io: ^0.0.1-dev.3
   hooks: ^2.2.0
+  saslprep: ^1.1.0
 
 dev_dependencies:
   lints: ^6.1.0

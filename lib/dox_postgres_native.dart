@@ -3,4 +3,4 @@
 library;
 
 export 'src/exceptions.dart';
-export 'src/pool.dart' hide debugRowValues;
+export 'src/pool.dart' hide debugRowValues, debugSetTimeout;

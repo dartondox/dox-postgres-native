@@ -2,7 +2,16 @@ part of '../pool.dart';
 
 /// A pool of connections of this isolate.
 final class _Pool {
-  _Pool(this.handle, this.key, this.config, this.max, this.timeout);
+  _Pool(
+    this.handle,
+    this.key,
+    this.config,
+    this.max,
+    this.timeout,
+    this.maxAge,
+    this.idle,
+    this.ssl,
+  ) : retires = maxAge != 0 || idle != 0;
 
   final int handle;
 
@@ -14,7 +23,16 @@ final class _Pool {
   final int max;
 
   /// the longest wait of a request, in microseconds
-  final int timeout;
+  int timeout;
+
+  /// The most time of a connection, and the most time that it can be free, in
+  /// microseconds. 0: no limit.
+  final int maxAge;
+  final int idle;
+  final bool retires;
+
+  /// null: plain text
+  final _Ssl? ssl;
 
   /// how many [PgNativePool.open] calls use it
   int users = 0;
@@ -33,8 +51,8 @@ final class _Pool {
   Future<List<InternetAddress>>? addresses;
 
   /// The connection for a new request, or null when it must wait. This is
-  /// the only place that picks or opens one. [alone]: a transaction starts,
-  /// it can not share a connection.
+  /// the only place that picks or opens one. [alone]: a transaction starts, or
+  /// the request is a [_Solo] one: it can not share a connection.
   ///
   /// An idle one, else a new one while there is room, else the one with the
   /// fewest requests.
@@ -43,7 +61,7 @@ final class _Pool {
     int least = 0;
     for (int i = 0; i < conns.length; i++) {
       _Conn conn = conns[i];
-      if (conn.tx != 0) continue;
+      if (conn.tx != 0 || conn.alone) continue;
       int load = conn.load;
       if (load == 0 && conn.state == _Conn.ready) return conn;
       if (best == null || load < least) {
@@ -73,7 +91,7 @@ final class _Pool {
     }
     while (queue.isNotEmpty) {
       bool begin = queue.first.kind == _Request.isBegin;
-      _Conn? conn = pick(begin);
+      _Conn? conn = pick(begin || queue.first is _Solo);
       if (conn == null) return;
       _Request request = queue.removeFirst();
       if (begin) _Engine.instance.start(conn, request);
@@ -138,12 +156,31 @@ final class _Engine {
 
   _Pool? find(int handle) => _pools[handle];
 
-  int open(LoginConfig config, int max, int timeout) {
+  int open(
+    LoginConfig config,
+    int max,
+    int timeout,
+    int maxAge,
+    int idle,
+    String sslMode,
+    String rootCert,
+  ) {
     if (max < 1) max = 1;
-    String key = '$max $timeout ${config.key}';
+    String key =
+        '$max $timeout $maxAge $idle $sslMode ${jsonEncode(rootCert)} '
+        '${config.key}';
     _Pool? pool = _byKey[key];
     if (pool == null) {
-      pool = _byKey[key] = _Pool(_newId(), key, config, max, timeout);
+      pool = _byKey[key] = _Pool(
+        _newId(),
+        key,
+        config,
+        max,
+        timeout,
+        maxAge,
+        idle,
+        sslMode == 'disable' ? null : _Ssl(config, sslMode, rootCert),
+      );
       _pools[pool.handle] = pool;
     }
     pool.users++;
@@ -168,6 +205,7 @@ final class _Engine {
     if (!_flushQueued && !_running) now = Timeline.now;
     request.at = now;
     dueAt(now + pool.timeout);
+    if (request is _Solo) request.enter();
     if (_waiting++ == 0) _waker.busy(true);
   }
 
@@ -191,9 +229,9 @@ final class _Engine {
     } else if (pool.closed) {
       return request.refuse(PgException('the pool is closed'));
     } else if (pool.queue.isEmpty) {
-      conn = pool.pick(false);
+      conn = pool.pick(request is _Solo);
     }
-    if (conn != null && conn.state == _Conn.ready) {
+    if (conn != null && !conn.holds && request is! _Solo) {
       conn.write(request, values);
     } else {
       // the app can change its values while the request waits
@@ -247,7 +285,9 @@ final class _Engine {
   }
 
   void _noTx(_Request request, int transaction) => request.refuse(
-    owns(transaction)
+    transaction == 0
+        ? PgException('no transaction to end')
+        : owns(transaction)
         ? PgException('the transaction is closed')
         : UnsupportedError(
             'dox_postgres_native: a transaction of another isolate can not '
@@ -281,6 +321,7 @@ final class _Engine {
     // by index: a connection that breaks can give its requests to others
     for (int i = 0; i < _dirty.length; i++) {
       _Conn conn = _dirty[i];
+      if (conn.holds) conn.proceed();
       conn.dirty = false;
       conn.flush();
     }
@@ -327,6 +368,8 @@ final class _Engine {
       // the loop must go on for the other connections
       try {
         conn.onEvents(poller.eventsAt(i));
+      } on _Broken catch (e) {
+        conn.lost(e.error);
       } on Object catch (e) {
         conn.lost(PgException('dox_postgres_native: $e'));
       }
