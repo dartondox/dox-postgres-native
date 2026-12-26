@@ -5,12 +5,34 @@ import 'dart:typed_data';
 class ParsedSql {
   ParsedSql._(String sql, this._names) : sql = utf8.encode(sql);
 
+  /// SQL that another isolate parsed.
+  ParsedSql.bytes(this.sql) : _names = null;
+
   /// the SQL with `$1, $2...` as the server wants it, in UTF-8
   final Uint8List sql;
 
   /// the `@name` parameters in the order of `$1, $2...`. Null for SQL
   /// that already has `$1, $2...`.
   final List<String>? _names;
+
+  /// for a request with no SQL of the app
+  static final ParsedSql none = ParsedSql._('', null);
+
+  /// The server reads the SQL up to a zero byte: with one in it, the rest
+  /// of the message would mean something else.
+  late final bool hasZero = sql.contains(0);
+
+  /// a hash of the bytes, for the statement cache of a connection
+  late final int hash = hashOf(sql);
+
+  /// FNV-1a, 64 bits
+  static int hashOf(Uint8List bytes) {
+    int h = 0xcbf29ce484222325;
+    for (int i = 0; i < bytes.length; i++) {
+      h = (h ^ bytes[i]) * 0x100000001b3;
+    }
+    return h;
+  }
 
   static final Map<String, ParsedSql> _named = <String, ParsedSql>{};
   static final Map<String, ParsedSql> _direct = <String, ParsedSql>{};

@@ -87,11 +87,16 @@ void main() {
       Future<Object?> slow = pool
           .query('SELECT pg_sleep(5)')
           .then<Object?>((_) => 'ok', onError: (Object e) => e);
-      await Future<void>.delayed(const Duration(milliseconds: 300));
-      await admin.query(
-        'SELECT pg_terminate_backend(pid) FROM pg_stat_activity '
-        "WHERE application_name = 'dpg_killed'",
-      );
+      // until the query runs there
+      for (int i = 0, ended = 0; i < 80 && ended == 0; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        PgNativeResult r = await admin.query(
+          'SELECT pg_terminate_backend(pid) FROM pg_stat_activity '
+          "WHERE application_name = 'dpg_killed' AND state = 'active' "
+          "AND query LIKE '%pg_sleep%'",
+        );
+        ended = r.rows.length;
+      }
       Object? e = await slow.timeout(const Duration(seconds: 3));
       expect(e, isA<PgServerException>());
       expect((e as PgServerException).code, '57P01');
@@ -239,6 +244,28 @@ void main() {
       );
       expect(r.rows.first['n'], 0);
       expect((await pool.query(sql)).rows.first['y'], isNull);
+    });
+
+    test('over 512 statements, the one used longest ago is closed', () async {
+      Future<int> kept(String sql) async =>
+          (await pool.query(
+                'SELECT count(*)::int AS n FROM pg_prepared_statements '
+                'WHERE statement = @s',
+                parameters: <String, Object>{'s': sql},
+              )).rows.first['n']
+              as int;
+      for (int i = 0; i < 520; i++) {
+        expect((await pool.query('SELECT $i AS lru')).rows.first['lru'], i);
+        // a use makes the first one young again
+        if (i == 500) await pool.query('SELECT 0 AS lru');
+      }
+      expect(await prepared(), 512);
+      expect(await kept('SELECT 0 AS lru'), 1);
+      expect(await kept('SELECT 1 AS lru'), 0);
+      expect(await kept('SELECT 519 AS lru'), 1);
+      // a closed one is prepared again
+      expect((await pool.query('SELECT 1 AS lru')).rows.first['lru'], 1);
+      expect(await prepared(), 512);
     });
   });
 }

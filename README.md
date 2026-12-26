@@ -1,6 +1,6 @@
 # dox_postgres_native
 
-Native Postgres client for Dart. It is the default Postgres driver of the Dox ORM.
+Postgres client in pure Dart, on the sockets of `dox_io`. It is the default Postgres driver of the Dox ORM.
 
 [![pub package](https://img.shields.io/pub/v/dox_postgres_native.svg)](https://pub.dev/packages/dox_postgres_native)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/dartondox/dox-postgres-native/blob/main/LICENSE)
@@ -21,28 +21,15 @@ To see what is ready and what may still change, read [Status and roadmap](https:
 
 ## How it works
 
-- Rust owns the connections and the pool.
+- All the code of the driver is Dart. The sockets are those of the `dox_io` package, which calls the operating system through `dart:ffi`.
+- The driver has no native library of its own, and no build hook. You do not need Rust or a C compiler.
 - The Postgres work of each isolate runs on the thread of that isolate. There is no extra runtime thread, and no thread hop per query.
 - Queries are pipelined: many queries go out on one connection without waiting for each answer.
 - Isolates that open the same settings share one pool. `maxConnections` is the limit for the whole process. An idle connection moves to an isolate that waits for one.
+- One isolate of the process, the keeper, opens and closes the sockets. Thus an isolate that stops leaves no open socket.
 - Your models and queries stay in Dart. You do not change any config.
 - It does not use the Dart `postgres` package. It has its own `@name` parser and value encoder.
 - Server errors are `PgServerException`, other errors are `PgException`.
-
-## The native library
-
-A build hook (`hook/build.dart`) gets the Rust library. It tries these in order:
-
-1. A path you set in your app `pubspec.yaml` (`hooks: user_defines: dox_postgres_native: lib_path: ...`).
-2. A ready-built library from the GitHub release, checked with sha256.
-3. A build from source with `cargo`. This needs [Rust](https://rustup.rs).
-
-The hook has no sha256 list for ready-built libraries yet, because no `dox_postgres_native-v*` release exists yet.
-The release workflow builds them for macOS, Linux and Windows on such a tag.
-So step 2 is skipped, and you need Rust to get the native driver.
-There is no Dart driver to fall back to.
-
-Use `dart run`, `dart test` or `dart build cli`. `dart compile exe` does not run build hooks.
 
 ## Use it
 
@@ -88,9 +75,11 @@ PgNativePool pool = PgNativePool.open(
 );
 ```
 
-- `requestTimeout` (default 300 s): the longest wait for one request (a free connection, the connect and the query). Over it, the request fails with a `PgException` that says `timeout`. A CancelRequest stops the query on the server, and its connection is closed. A transaction with no request for this long is rolled back.
-- `maxConnectionAge` (default: no limit): a connection older than this is closed when it is next free. It is never closed while a query or a transaction uses it. Once it is too old it takes no new query, so it is free soon also under steady load. A new one opens when it is needed. Useful behind a load balancer, or to follow a DNS change after a failover.
+- `requestTimeout` (default 300 s): the longest wait for one request (a free connection, the start of a connection and the query). Over it, the request fails with a `PgException` that says `timeout`. A CancelRequest stops the query on the server, and its connection is closed. A transaction with no request for this long is rolled back.
+- `maxConnectionAge` (default: no limit): a connection older than this is closed when it is next free. It is never closed while a query or a transaction uses it. Once it is too old it takes no new query, so it is free soon also under steady load. A new one opens when it is needed. Useful behind a load balancer, or to follow a DNS change after a failover: the driver looks up the host name again for the new connection.
 - `idleTimeout` (default: kept): a free connection that is not used for this long is closed. A new one opens when it is needed.
+
+TCP keepalive is on for each connection, with no setting. After 60 s with no data, the operating system sends a probe each 10 s. After 6 probes with no answer, the connection ends. Thus the driver finds a server that stopped without a message, also when no request waits. Unix sockets have no keepalive.
 
 `fromUrl` takes the same three. Isolates share one pool only when all settings are the same.
 
@@ -113,7 +102,7 @@ try {
 - A query with a token gets a connection for itself, so the cancel can not stop another query. In a transaction, it is not pipelined: it waits for the queries before it, and the ones after it wait for it.
 - In a transaction, a cancelled query is an error, so Postgres aborts the transaction. Roll it back.
 - One token can stop many queries. Use it in the isolate that made it.
-- A transaction started in another isolate does not take a query with a token. It throws a `PgException`.
+- A token also works in a transaction that another isolate started.
 - The CancelRequest goes in plain text on a new connection, like libpq before Postgres 17.
 
 ## Faster rows
@@ -152,7 +141,7 @@ await for (PgNativeResult chunk in pool.stream(
 - `cancelToken` stops it too. Then the stream fails with `PgQueryCancelledException`.
 - An error (eg. a `PgServerException`) comes as a stream error, then the stream ends. A plan that is out of date after an `ALTER TABLE` is prepared again and sent once more, like `query`, when no chunk came yet.
 - It holds one connection until it ends. A paused listener that waits longer than `requestTimeout` fails the stream with a timeout.
-- It works in a transaction (`transaction: tx`). Other queries of that transaction wait until the stream ends. The stream works only in the isolate that started the transaction.
+- It works in a transaction (`transaction: tx`). Other queries of that transaction wait until the stream ends. The transaction can be of another isolate. Then each chunk goes through that isolate.
 
 ## Parameter values
 
@@ -184,7 +173,7 @@ try {
 - `disable` (the default): no TLS.
 - `prefer`: TLS when the server has it, no certificate check.
 - `require`: TLS, no certificate check.
-- `verify-ca`: TLS, and the certificate chain is checked. The host name is not checked.
+- `verify-ca`: TLS, and the certificate chain is checked. With `sslRootCert`, the host name is not checked. Without `sslRootCert`, the host name is checked too, as for `verify-full`.
 - `verify-full`: TLS, and the certificate and the host name are checked.
 
 `verify-ca` and `verify-full` use the Mozilla roots and the roots of the system.
@@ -207,63 +196,52 @@ PgNativePool pool = PgNativePool.open(
 - A file that is missing, or has no valid certificate, throws a `PgException` that names the file.
 - `prefer` and `require` do not use it.
 
-## Skip the download
+TLS uses the TLS library of `dox_io` (`libdox_tls`). The build hook of `dox_io` gets that library, with no step from you. Read the [dox_io README](https://pub.dev/packages/dox_io) for the sources that the hook uses.
+Connections without TLS do not use the library.
 
-By default the build hook gets the native library for this package. If your app does not use this database, you can turn that off.
-In your app `pubspec.yaml`:
+## Build your program
 
-```yaml
-hooks:
-  user_defines:
-    dox_postgres_native:
-      skip: true
-```
-
-Then no library is downloaded or built. Only a real `true` counts. The text `'true'` in quotes does not skip.
-If the app still opens a pool, it throws an error that says the library is not in the build.
+- `dart run` and `dart test` operate as usual.
+- For a release, use `dart build cli`. It writes the program into `build/cli/<system>/bundle/bin/` and the TLS library into `build/cli/<system>/bundle/lib/`. Keep the `bin` folder and the `lib` folder together.
+- `dart compile exe` and `dart compile aot-snapshot` do not build a program that uses this package. `dox_io` has a build hook, and Dart stops with this message: `'dart compile' does not support build hooks, use 'dart build' instead.`
 
 ## Features
 
-- Many queries go to Rust in one call. Many results come back in one call.
+- Many queries go to the server in one write. The driver reads many results in one read.
 - Each connection keeps its prepared statements.
 - Transactions: `pool.begin()`, `pool.commit(tx)`, `pool.rollback(tx)`.
 - Row streaming in chunks, with backpressure: `pool.stream(sql)`.
 - Query cancel: `PgCancelToken`.
 - Pool settings: `requestTimeout`, `maxConnectionAge`, `idleTimeout`.
 - Parameters as a map for `@name`, or a list for `$1, $2`.
-- TLS with rustls.
+- TLS, with a check of the certificate and of the host name.
 
 ## Fuzzing
 
-The code that reads bytes from the server has fuzz targets in `native/fuzz/`. CI runs each one for 60 seconds when `native/` changes.
+The code that reads bytes from the server has fuzz targets in `fuzz/`. One file is one target. CI runs each target when `lib/` or `fuzz/` changes.
 
-- `messages`: random bytes as a stream of backend messages. It cuts the frames with `frame` and runs `columns`, `row`, `error_body` and `error_code` on each body. All at once and in small pieces must give the same result. Where the `postgres-protocol` crate reads a DataRow, a RowDescription or an ErrorResponse without an error, our parser must give the same values.
-- `rows`: a RowDescription and DataRows built from the input, made into a rows record with `rows_record`. The record must have the exact shape that Dart reads (`_rows` in `lib/src/pool.dart`): its lengths match what follows, and it ends where the length says.
-- `conn_read`: the real read loop of a connection (`Conn::messages`), with some requests waiting (queries, a stream, BEGIN, COMMIT), fed with server bytes. No panic. All at once and in pieces give the same records, the same error and the same bytes to send. Every record `ready` has the shape Dart reads. The records are not much bigger than the input. A DataRow with another count of values than the columns, or rows before their columns, is refused.
-- `login`: the login of a connection (`Conn::messages` in the `Auth` state): cleartext, MD5 and SCRAM requests, key data, errors, with queries waiting. No panic. All at once and in pieces give the same records, the same error and the same state. The waiting queries are sent when the login ends, not before.
+- `replies`: a server on a loopback port sends changed bytes as the answers to the queries of a connection. The input has some requests (queries, queries with fast rows, streams). Each request must end with rows or with a `PgException`. No other error is permitted. The bytes all at once and the bytes in small pieces must give the same result. The values of the rows go through the length checks and the decoders.
+- `login`: the same server sends changed bytes from the first message of a connection: clear text, MD5 and SCRAM requests, the key data and errors. The checks are those of `replies`.
+- `values`: the decoders of the result values, one value at a time, with the [covfuzz](https://pub.dev/packages/covfuzz) package. `json` and `jsonb` values must be the same as from the Dart JSON decoder. Text values must be the same as from the Dart UTF-8 decoder.
 
-To run one locally:
+To run one target locally:
 
 ```sh
-rustup toolchain install nightly
-cargo install cargo-fuzz --locked
-cd native
-cp Cargo.lock fuzz/Cargo.lock
-mkdir -p /tmp/corpus/messages /tmp/corpus/rows /tmp/corpus/conn_read /tmp/corpus/login
-cargo +nightly fuzz run messages /tmp/corpus/messages fuzz/corpus/messages -- -max_total_time=300 -max_len=65536
-cargo +nightly fuzz run rows /tmp/corpus/rows fuzz/corpus/rows -- -max_total_time=300 -max_len=65536
-cargo +nightly fuzz run conn_read /tmp/corpus/conn_read fuzz/corpus/conn_read -- -max_total_time=300 -max_len=65536
-cargo +nightly fuzz run login /tmp/corpus/login fuzz/corpus/login -- -max_total_time=300 -max_len=65536
+dart run fuzz/replies.dart
+dart run fuzz/login.dart
+dart run --enable-vm-service=0 --no-pause-isolates-on-exit fuzz/values.dart
 ```
 
-- The first folder gets the new inputs the fuzzer finds. Use a temp folder, so `fuzz/corpus/` keeps only the small seed files. Commit a new seed there only when it is useful.
-- A crash stops the run. The input that caused it is in `fuzz/artifacts/<target>/`. Run it again with `cargo +nightly fuzz run <target> fuzz/artifacts/<target>/<file>`.
-- The seeds of all targets also run as a unit test (`cargo test`). The `conn_read` input is: one byte for the piece size, one byte for the request count, one byte per request, then the server bytes. The `login` input is: one byte for the piece size, one byte for the count of waiting queries, then the server bytes.
-- The fuzz crate builds the same source as `native/`. Keep the dependencies in `native/fuzz/Cargo.toml` the same as in `native/Cargo.toml`. CI checks this. `fallible-iterator` is there only for the fuzz code, which reads `postgres-protocol` messages.
+- The first argument is the random seed. The default is the time. The second argument is the run time in seconds. The default is 60.
+- The seeds are the files in `fuzz/corpus/replies/` and `fuzz/corpus/login/`. Each target runs its seeds first. Commit a new seed there only when it is useful.
+- The `replies` input is: one byte for the piece size, one byte for the request count, one byte per request, then the server bytes. The `login` input is: one byte for the piece size, one byte for the count of queries, then the server bytes.
+- A failure stops the run. The log shows the input, a smaller input and the random seed. The inputs are in `fuzz/artifacts/<target>/`.
+- To log each new type of failure and then continue, set `FUZZ_KEEP_GOING=1`.
+- When a target fails, add its input to the unit tests with the fix (`test/bad_server_test.dart`).
 
 ## Documentation
 
-- [Native Postgres driver](https://dartondox.dev/latest/database/postgres-native/)
+- [Postgres driver](https://dartondox.dev/latest/database/postgres-native/)
 - [API reference](https://pub.dev/documentation/dox_postgres_native/latest/)
 
 ## License

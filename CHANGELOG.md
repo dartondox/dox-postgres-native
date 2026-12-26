@@ -1,3 +1,28 @@
+## Unreleased
+
+- The engine is now Dart. Before, it was a Rust library. The sockets are those of the `dox_io` package. The API does not change.
+- This package has no native library and no build hook. There is no download, and you do not need Rust. The user defines `lib_path` and `skip` of `dox_postgres_native` have no effect now. TLS uses the library of `dox_io`, which the build hook of `dox_io` gets.
+- As before, build a program with `dart build cli`. `dart compile exe` does not build it, because `dox_io` has a build hook.
+- Faster. In our database benchmark (Linux, 256 HTTP connections), the Dart engine gives more requests per second than the Rust engine. The server memory is lower in all three tests.
+  - 1 isolate, 10 database connections: approximately 10% more.
+  - 2 isolates, 10 database connections: approximately 5% more.
+  - 2 isolates, 256 database connections: approximately 19% more.
+- New: streams and cancel tokens work in a transaction that another isolate started. Before, they threw a `PgException`.
+- Changed: `sslMode: verify-ca` without `sslRootCert` now also checks the host name, as `verify-full` does. With the public certificate authorities, a check without the name is not safe. With `sslRootCert`, `verify-ca` checks only the chain, as before.
+- Changed: when an isolate is killed, the driver cancels its query on the server after 100 ms at most. Before, the query ran to its end. Thus a long write of a killed isolate is rolled back.
+- Changed: an isolate that runs long synchronous code keeps its idle connections until it returns to its event loop.
+- Changed: `requestTimeout` now also includes the time that a connection uses to start (the connect, TLS and the login). Before, a request could wait up to 15 s for a host that does not answer.
+- Changed: the driver looks up a host name again after a connection ends because of `maxConnectionAge`, and after a connect that failed. Thus it follows a DNS change after a failover. If the lookup fails, the driver uses the last good addresses.
+- Changed: if a host has more than one address, each address gets a part of the connect time.
+- New: TCP keepalive is on for the connections. The first probe goes after 60 s with no data, then one probe each 10 s. After 6 probes with no answer, the connection ends. Unix sockets have no keepalive.
+- Changed: the driver does not read the environment variable `SSL_CERT_FILE`. Use `sslRootCert`.
+- Changed: a SCRAM login with more than 1,000,000 rounds is refused. The rounds come from the server, and they block the isolate.
+- Changed: a value with a wrong length for its type fails its query with a `PgException` (`can not read the result`). The connection and the other queries continue.
+- Changed: while the isolate that opened a pool lives, a `close` in another isolate does not close the shared pool. Before, it gave back the open of the first isolate. After the first isolate ended, a `close` in another isolate closes the pool.
+- New dependencies: `dox_io`, `saslprep` and `ffi`. `code_assets` and `hooks` are not dependencies now.
+- New: fuzz targets in Dart for the code that reads bytes from the server (`fuzz/`). They replace the `cargo fuzz` targets. CI runs them when `lib/` or `fuzz/` changes.
+- A release has no libraries in the GitHub release now. CI runs the tests on Linux, macOS and Windows.
+
 ## 3.2.5
 
 - Faster: the driver reads a text value 8 bytes at a time when it looks for bytes that are not ASCII. On the rows of the HttpArena fortunes test (201 rows), this check goes from 32.6 µs to 20.5 µs. The values that a query gives do not change.

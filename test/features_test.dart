@@ -59,6 +59,72 @@ void main() {
   setUpAll(() => watcher = openPool('dpg_feat_watcher'));
   tearDownAll(() => watcher.close());
 
+  test('the pool object itself can go to another isolate', () async {
+    PgNativePool pool = openPool('dpg_feat_sent');
+    await pool.query('SELECT 1');
+    int n = await Isolate.run(
+      () async => (await pool.query('SELECT 5 AS n')).rows.single['n'] as int,
+    );
+    expect(n, 5);
+    pool.close();
+  });
+
+  test('a stream of a dead isolate does not end the transaction', () async {
+    PgNativePool pool = openPool('dpg_feat_dead');
+    int tx = await pool.begin();
+    await pool.query('CREATE TEMP TABLE keep AS SELECT 7 n', transaction: tx);
+    ReceivePort port = ReceivePort();
+    Isolate child = await Isolate.spawn(_streamHere, <Object>[
+      pool.handle,
+      tx,
+      port.sendPort,
+    ]);
+    // the server works on the second chunk
+    expect(await port.first, 10);
+    child.kill(priority: Isolate.immediate);
+    PgNativeResult kept = await pool.query(
+      'SELECT n FROM keep',
+      transaction: tx,
+    );
+    expect(kept.rows.single['n'], 7);
+    await pool.commit(tx);
+    pool.close();
+  });
+
+  test('after a timeout the others keep their statements', () async {
+    PgNativePool pool = openPool(
+      'dpg_feat_keep',
+      requestTimeout: const Duration(milliseconds: 800),
+    );
+    int tx = await pool.begin();
+    Future<Object?> count() async {
+      await pool.query('SELECT 1 AS a', transaction: tx);
+      PgNativeResult all = await pool.query(
+        'SELECT count(*)::int AS n FROM pg_prepared_statements',
+        transaction: tx,
+      );
+      return all.rows.single['n'];
+    }
+
+    Object? before = await count();
+    bool isOver = false;
+    Future<void> slow = expectLater(
+      pool.query('SELECT pg_sleep(5)').whenComplete(() => isOver = true),
+      throwsA(isA<PgException>()),
+    );
+    // the transaction has the same limit
+    while (!isOver) {
+      await count();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    await slow;
+    // the keeper stops it, and waits for the end of its connection
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    expect(await count(), before);
+    await pool.rollback(tx);
+    pool.close();
+  });
+
   group('pool settings', () {
     test('requestTimeout fails a slow query, the pool still works', () async {
       String app = 'dpg_rt_$pid';
@@ -213,7 +279,7 @@ void main() {
         'SELECT pg_sleep(10)',
         cancelToken: token,
       );
-      // let it go to Rust, but not yet to the server
+      // let it go to the connection, but not yet to the server
       await Future<void>.delayed(Duration.zero);
       token.cancel();
       await expectLater(slow.timeout(const Duration(seconds: 5)), cancelled);
@@ -223,7 +289,7 @@ void main() {
       await pool.query('DROP TABLE IF EXISTS pgn_cancel');
       await pool.query('CREATE TABLE pgn_cancel (n int)');
       PgCancelToken token = PgCancelToken();
-      // cancelled before the flush to Rust
+      // cancelled before the flush to the connection
       Future<PgNativeResult> a = pool.query(
         'INSERT INTO pgn_cancel VALUES (1)',
         cancelToken: token,
@@ -285,7 +351,7 @@ void main() {
       two.close();
     });
 
-    test('a token in a transaction of another isolate is refused', () async {
+    test('a stream and a token in a transaction of another isolate', () async {
       PgNativePool two = openPool('${app}_xtx');
       ReceivePort fromChild = ReceivePort();
       StreamIterator<Object?> msgs = StreamIterator<Object?>(fromChild);
@@ -294,25 +360,62 @@ void main() {
       SendPort toChild = msgs.current as SendPort;
       await msgs.moveNext();
       int tx = msgs.current as int;
-      Matcher refused = throwsA(
-        isA<PgException>().having(
-          (PgException e) => e.message,
-          'message',
-          contains('works only in the isolate that started the transaction'),
-        ),
+      const String numbers =
+          r'SELECT i, now() AS t FROM generate_series(1, $1::int) i';
+      List<int> sizes = <int>[];
+      await for (PgNativeResult chunk in two.stream(
+        numbers,
+        parameters: <Object?>[10],
+        transaction: tx,
+        chunkSize: 4,
+      )) {
+        expect(chunk.columns, <String>['i', 't']);
+        expect(chunk.rows.first['t'], isA<DateTime>());
+        sizes.add(chunk.rows.length);
+      }
+      expect(sizes, <int>[4, 4, 2]);
+      // the listener leaves, and is slow before that
+      int chunks = 0;
+      await for (PgNativeRows chunk in two.streamRows(
+        numbers,
+        parameters: <Object?>[1000000],
+        transaction: tx,
+        chunkSize: 100,
+      )) {
+        expect(chunk.rows.first['i'], 1 + 100 * chunks);
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+        if (++chunks == 5) break;
+      }
+      // a query with a token that nobody cancels
+      expect(
+        (await two.query(
+          'SELECT 1 AS n',
+          transaction: tx,
+          cancelToken: PgCancelToken(),
+        )).rows.single['n'],
+        1,
       );
-      await expectLater(
-        two.query('SELECT 1', transaction: tx, cancelToken: PgCancelToken()),
-        refused,
+      PgCancelToken token = PgCancelToken();
+      Stopwatch time = Stopwatch()..start();
+      Future<PgNativeResult> slow = two.query(
+        'SELECT pg_sleep(10)',
+        transaction: tx,
+        cancelToken: token,
       );
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      token.cancel();
+      await expectLater(slow, cancelled);
+      expect(time.elapsedMilliseconds, lessThan(5000));
+      // the error of the server comes back too
       await expectLater(
         two.stream('SELECT 1', transaction: tx).toList(),
-        refused,
-      );
-      // a plain query still works there
-      expect(
-        (await two.query('SELECT 1 AS n', transaction: tx)).rows.single['n'],
-        1,
+        throwsA(
+          isA<PgServerException>().having(
+            (PgServerException e) => e.code,
+            'code',
+            '25P02',
+          ),
+        ),
       );
       toChild.send('end');
       await msgs.moveNext();
@@ -592,6 +695,18 @@ Future<int> _plainRun(int handle) async {
 /// a closure with only [handle], so it can go to another isolate
 Future<int> Function() _plainQueries(int handle) =>
     () => _plainRun(handle);
+
+/// `[handle, transaction, port]`: sends the size of each chunk of a slow stream.
+Future<void> _streamHere(List<Object> args) async {
+  PgNativePool pool = PgNativePool.fromHandle(args[0] as int);
+  await for (PgNativeResult part in pool.stream(
+    'SELECT i, pg_sleep(0.03) FROM generate_series(1, 1000) i',
+    transaction: args[1] as int,
+    chunkSize: 10,
+  )) {
+    (args[2] as SendPort).send(part.rows.length);
+  }
+}
 
 /// Starts a transaction, sends its id, and stays alive until told.
 Future<void> _beginHere(List<Object> args) async {
