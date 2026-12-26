@@ -9,7 +9,7 @@ environment:
 
 dependencies:
   crypto: ^3.0.7
-  dox_io: ^0.0.1-dev.4
+  dox_io: ^0.1.0-dev.1
   ffi: ^2.2.0
   saslprep: ^1.1.0
 
