@@ -236,6 +236,17 @@ void main() {
     await server.stop();
   });
 
+  test('a cancel connection that is reset does not end the process', () async {
+    // a process of its own: the test runner catches what ends an app
+    ProcessResult app = await Process.run(Platform.resolvedExecutable, <String>[
+      '--packages=${(await Isolate.packageConfig)!.toFilePath()}',
+      'test/reset_cancel_app.dart',
+    ]);
+    expect('${app.stderr}', isEmpty);
+    expect('${app.stdout}'.trim(), 'alive');
+    expect(app.exitCode, 0);
+  }, testOn: 'linux || mac-os');
+
   test('only the isolate that opened a pool can close it', () async {
     FakeServer server = await FakeServer.start(
       (Socket client, int number, int step, Uint8List b) =>

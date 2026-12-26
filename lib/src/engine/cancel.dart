@@ -34,6 +34,9 @@ abstract final class CancelRequest {
     bool isSent = false;
     try {
       socket = await Socket.connect(address, port, timeout: wait);
+      // It ends with the error of the write too, and an error that nobody hears
+      // in the root zone ends the process.
+      socket.done.ignore();
       Uint8List message = Uint8List(8 + key.length)..setAll(8, key);
       ByteData.sublistView(message)
         ..setUint32(0, message.length)
