@@ -42,8 +42,15 @@ final class PgDriver extends PoolDriver {
       return Ssl.trustFile(context, rootCert, _rootCert);
     }
     context.trustBundled();
+    // As OpenSSL does: the file of SSL_CERT_FILE is in the place of the
+    // certificates of the system.
+    String file = Platform.environment['SSL_CERT_FILE'] ?? '';
     try {
-      context.trustSystem();
+      if (file.isNotEmpty) {
+        Ssl.trustFile(context, file, 'SSL_CERT_FILE');
+      } else {
+        context.trustSystem();
+      }
     } on TlsException {
       // the bundled ones are there
     }

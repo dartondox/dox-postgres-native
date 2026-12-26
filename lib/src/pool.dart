@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:ffi' show Int64Pointer;
-import 'dart:io' show TlsException;
+import 'dart:io' show Platform, TlsException;
 import 'dart:math';
 import 'dart:typed_data';
 
