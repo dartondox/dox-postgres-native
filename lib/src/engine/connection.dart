@@ -131,6 +131,9 @@ final class _Conn extends _ParamWriter {
   /// null: plain text
   _Secure? _tls;
 
+  /// for the [Tls] object of this socket, see [Tls.borrow]. 0: none.
+  int _ticket = 0;
+
   /// the process id and the secret of the server, for a CancelRequest
   Uint8List? _key;
 
@@ -192,8 +195,9 @@ final class _Conn extends _ParamWriter {
   // ---- connect ----
 
   /// The connect of the socket [fd] to [address] is on the way.
-  void dial(int fd, String address) {
+  void dial(int fd, String address, int ticket) {
     _Engine engine = _Engine.instance;
+    _ticket = ticket;
     _fd = fd;
     _address = address;
     use = engine.poller.newUse();
@@ -203,12 +207,21 @@ final class _Conn extends _ParamWriter {
   }
 
   /// It is ready: another isolate used the socket [fd] and gave it to the pool.
-  void take(int fd, String address, Uint8List state) {
+  /// [ticket]: 0 for plain text.
+  void take(
+    int fd,
+    String address,
+    int ticket,
+    Uint8List? key,
+    Uint8List state,
+  ) {
     _Engine engine = _Engine.instance;
     _fd = fd;
     _address = address;
     use = engine.poller.newUse();
     engine.conns[fd] = this;
+    _key = key;
+    if (ticket != 0) _tls = _Secure(Tls.borrow(ticket), fd);
     _restore(_StateReader(state));
     this.state = ready;
     _update();
@@ -218,7 +231,6 @@ final class _Conn extends _ParamWriter {
   }
 
   void _restore(_StateReader from) {
-    _key = from.bytes();
     _names = from.number();
     _uses = from.number();
     for (int i = from.number(); i > 0; i--) {
@@ -238,7 +250,6 @@ final class _Conn extends _ParamWriter {
 
   TransferableTypedData _save() {
     _StateWriter to = _StateWriter()
-      ..bytes(_key)
       ..number(_names)
       ..number(_uses)
       ..number(_closing.length);
@@ -268,15 +279,17 @@ final class _Conn extends _ParamWriter {
 
   /// The pool gets this free connection for another isolate.
   void give() {
-    // ponytail: a TLS object belongs to its isolate, so the next one opens a new
-    // connection in this place. dox_io has no way yet to lend the object.
-    if (_old || _tls != null) return close();
+    _Secure? tls = _tls;
+    // With a part of a record on the way only this isolate can go on. That is
+    // rare, so a new connection takes this place.
+    if (_old || tls != null && !tls.isIdle) return close();
     TransferableTypedData moved = _save();
     int slot = this.slot;
     // no [Say.lost] for it
     this.slot = 0;
+    // it also gives the [Tls] object back, before the message says so
     close();
-    _Engine.instance.link.give(slot, _last, moved);
+    _Engine.instance.link.give(slot, _last, tls != null, moved);
   }
 
   /// Gives the socket back for one to the next address. [why]: what this one
@@ -294,8 +307,7 @@ final class _Conn extends _ParamWriter {
       return _redial(error != 0 ? c.errorText(error) : 'the connect failed');
     }
     _Engine.instance.poller.set(_fd, c.epollIn, use: use);
-    // no TLS on a Unix socket
-    if (pool.ssl != null && !pool.config.host.startsWith('/')) {
+    if (_ticket != 0) {
       state = asking;
       _bytes(_sslRequest);
       _Engine.instance.touch(this);
@@ -332,26 +344,16 @@ final class _Conn extends _ParamWriter {
         pool.config.error('the server sent data before the TLS handshake'),
       );
     }
-    _Ssl ssl = pool.ssl!;
     switch (b[0]) {
       case 0x53: // S
         try {
-          _tls = _Secure(
-            Tls.client(
-              ssl.context,
-              ssl.name.name,
-              ip: ssl.name.ip,
-              asks: true,
-              anyName: ssl.anyName,
-            ),
-            _fd,
-          );
+          _tls = _Secure(Tls.borrow(_ticket), _fd);
         } on TlsException catch (e) {
           return lost(pool.config.tlsError(e.message));
         }
         state = shaking;
         _shake();
-      case 0x4e when ssl.required: // N
+      case 0x4e when pool.settings!.sslMode != 'prefer': // N
         lost(pool.config.tlsError('server does not support TLS'));
       case 0x4e:
         _startup();
@@ -368,7 +370,7 @@ final class _Conn extends _ParamWriter {
         case Tls.wait:
           // some records can wait for the socket
           return _Engine.instance.touch(this);
-        case Tls.ask when !pool.ssl!.checks:
+        case Tls.ask when !Ssl.checks(pool.settings!.sslMode):
           tls.accept(true);
           secure.judged();
         case Tls.ask:
@@ -381,7 +383,7 @@ final class _Conn extends _ParamWriter {
         case Tls.failed:
           return lost(
             pool.config.tlsError(
-              _Ssl.why(tls.verifyError, tls.failure.message),
+              _Secure.why(tls.verifyError, tls.failure.message),
             ),
           );
         default:
@@ -411,7 +413,7 @@ final class _Conn extends _ParamWriter {
 
   /// The certificate is bad.
   void _refused(int error) {
-    lost(pool.config.tlsError(_Ssl.why(error, 'bad certificate ($error)')));
+    lost(pool.config.tlsError(_Secure.why(error, 'bad certificate ($error)')));
   }
 
   // ---- requests ----
@@ -522,7 +524,7 @@ final class _Conn extends _ParamWriter {
   Future<void> _stop() {
     Uint8List? key = _key;
     if (key == null) return Future<void>.value();
-    return _CancelRequest.send(_address, pool.config.port, key);
+    return CancelRequest.send(_address, pool.config.port, key);
   }
 
   void _cancelSent(void _) {
@@ -911,7 +913,8 @@ final class _Conn extends _ParamWriter {
           throw _Broken(_serverError(b, at + 5, next));
         case 0x4b: // K
           if (next - at < 13) _Broken.badMessage();
-          _key = b.sublist(at + 5, next);
+          Uint8List key = _key = b.sublist(at + 5, next);
+          _Engine.instance.link.send(Say.key, <Object>[slot, key]);
         case 0x5a: // Z
           state = ready;
           _last = _Engine.instance.now;
@@ -1157,8 +1160,7 @@ final class _Conn extends _ParamWriter {
     if (first != null) {
       int at = first.at + pool.timeout;
       if (now >= at) {
-        // else the query runs on in the server
-        if (first is! _Solo || first.isRunning) _stop();
+        // the keeper stops the query, see [Say.lost]
         lost(pool.timedOut());
         return _Engine._never;
       }
@@ -1213,6 +1215,7 @@ final class _Conn extends _ParamWriter {
 
   void close() {
     bool young = state < ready;
+    bool running = _head != null;
     state = closed;
     _leaveSocket();
     pool.conns.remove(this);
@@ -1223,12 +1226,17 @@ final class _Conn extends _ParamWriter {
     _held = _own = null;
     load = 0;
     if (slot != 0) {
-      _Engine.instance.link.lost(this, stale: _stale, young: young);
+      _Engine.instance.link.lost(
+        this,
+        stale: _stale,
+        young: young,
+        running: running,
+      );
     }
   }
 
-  /// Nothing here uses the socket after this. Only then the keeper gets it
-  /// back: it closes it, and another one can have its number at once.
+  /// Nothing here uses the socket and the [Tls] object after this. Only then the
+  /// keeper gets them back: it closes them, or lends them to the next one.
   void _leaveSocket() {
     if (_fd < 0) return;
     _Engine.instance.poller.ignore(_fd);

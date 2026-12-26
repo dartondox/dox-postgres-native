@@ -1,8 +1,8 @@
 part of '../pool.dart';
 
-/// What moves with a connection to another isolate: the cancel key and the
-/// prepared statements, which the server still has. In one block of bytes, that
-/// the keeper does not read.
+/// What moves with a connection to another isolate: the prepared statements,
+/// which the server still has. In one block of bytes, that the keeper does not
+/// read.
 ///
 /// The numbers have the byte order of the network. A length of -1 is null.
 final class _StateReader {

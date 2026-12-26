@@ -3,14 +3,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:developer' show Timeline;
 import 'dart:ffi' show Int64, Int64Pointer, NativePort, Pointer, nullptr;
-import 'dart:io'
-    show
-        File,
-        FileSystemException,
-        InternetAddress,
-        InternetAddressType,
-        Socket,
-        TlsException;
+import 'dart:io' show TlsException;
 import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
@@ -19,9 +12,11 @@ import 'package:dox_io/libc.dart' as c;
 import 'package:dox_io/poller.dart';
 import 'package:dox_io/tls.dart';
 import 'package:dox_io/waker.dart';
+import 'package:dox_postgres_native/src/engine/cancel.dart';
 import 'package:dox_postgres_native/src/engine/keeper.dart';
 import 'package:dox_postgres_native/src/engine/login.dart';
 import 'package:dox_postgres_native/src/engine/share.dart';
+import 'package:dox_postgres_native/src/engine/ssl.dart';
 import 'package:dox_postgres_native/src/exceptions.dart';
 import 'package:dox_postgres_native/src/sql.dart';
 

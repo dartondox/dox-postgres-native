@@ -32,9 +32,6 @@ final class _Pool {
   int idle = 0;
   bool retires = false;
 
-  /// null: plain text
-  _Ssl? ssl;
-
   /// how many [PgNativePool.open] calls of this isolate use it
   int users = 0;
   bool closed = false;
@@ -82,9 +79,8 @@ final class _Pool {
   /// it never had.
   void schemaChanged() => schema.value = _Engine.instance.newId();
 
-  void use(PoolSettings settings, _Ssl? ssl) {
+  void use(PoolSettings settings) {
     this.settings = settings;
-    this.ssl = ssl;
     max = settings.max;
     timeout = settings.timeout;
     maxAge = settings.maxAge;
@@ -345,7 +341,8 @@ final class _Engine {
     String key = settings.key;
     _Pool? pool = _byKey[key];
     if (pool == null) {
-      pool = _Pool(newId())..use(settings, _Ssl.of(settings));
+      Ssl.check(settings.sslMode, settings.rootCert);
+      pool = _Pool(newId())..use(settings);
       link.start();
       _byKey[key] = _pools[pool.handle] = pool;
       link.asked[pool.handle] = pool;

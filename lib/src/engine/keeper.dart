@@ -13,15 +13,26 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:ffi';
-import 'dart:io' show InternetAddress, InternetAddressType, OSError, pid, sleep;
+import 'dart:io'
+    show
+        InternetAddress,
+        InternetAddressType,
+        OSError,
+        TlsException,
+        pid,
+        sleep;
 import 'dart:isolate';
 import 'dart:developer' show Timeline;
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dox_io/libc.dart' as c;
+import 'package:dox_io/tls.dart';
+import 'package:dox_postgres_native/src/engine/cancel.dart';
 import 'package:dox_postgres_native/src/engine/login.dart';
 import 'package:dox_postgres_native/src/engine/share.dart';
+import 'package:dox_postgres_native/src/engine/ssl.dart';
+import 'package:dox_postgres_native/src/exceptions.dart';
 import 'package:ffi/ffi.dart';
 
 /// The first item of each message. A change here needs a new number in
@@ -55,11 +66,12 @@ abstract final class Say {
   static const int redial = 8;
 
   /// slot: the connection ended. true: look up the host again. true: it was
-  /// never ready.
+  /// never ready. true: a query had no answer yet, so the server must stop it.
   static const int lost = 9;
 
-  /// slot, time of its last use, state: a free connection goes to the pool.
-  /// The state is only for the next link.
+  /// slot, time of its last use, does it use TLS, state: a free connection goes
+  /// to the pool. The state is only for the next link. The link closed its loan
+  /// of the [Tls] object before.
   static const int give = 10;
 
   /// pool: it was idle for some time, so it takes no slot that gets free
@@ -67,6 +79,10 @@ abstract final class Say {
 
   /// tag: wants the port of the link that has it, for one of its transactions
   static const int find = 12;
+
+  /// slot, process id and secret: the login is done, and a CancelRequest needs
+  /// these bytes
+  static const int key = 13;
 
   // ---- to a link ----
 
@@ -83,13 +99,15 @@ abstract final class Say {
   /// handle: the answer to [join] for a pool that is closed
   static const int gone = 23;
 
-  /// pool, slot, socket, address: a new connection
+  /// pool, slot, socket, address, ticket: a new connection. The ticket is for
+  /// its [Tls] object, 0 for plain text.
   static const int grant = 24;
 
-  /// slot, socket, address: the answer to [redial]
+  /// slot, socket, address, ticket: the answer to [redial]
   static const int dial = 25;
 
-  /// pool, slot, why: no address of the host works. The slot is gone.
+  /// pool, slot, text of the error: no address of the host works. The slot is
+  /// gone.
   static const int failed = 26;
 
   /// pool: No slot is free. From now on the link gets the ones that get free,
@@ -99,8 +117,8 @@ abstract final class Say {
   /// pool: closed for all
   static const int shut = 28;
 
-  /// pool, slot, socket, address, time of its start, time of its last use,
-  /// state: a connection that another link gave
+  /// pool, slot, socket, address, ticket, bytes of [key], time of its start,
+  /// time of its last use, state: a connection that another link gave
   static const int take = 29;
 
   /// pool, keep, spare: see `Seat`
@@ -146,6 +164,9 @@ final class PoolSettings {
   final int idle;
   final String sslMode;
   final String rootCert;
+
+  /// no TLS on a Unix socket
+  bool get usesTls => sslMode != 'disable' && !config.host.startsWith('/');
 
   /// All of it as JSON, so it is also the form that goes to other isolates. It
   /// has no zero byte, which would end a string of [KeeperPort.post].
@@ -363,8 +384,6 @@ final class _Link {
   final SendPort port;
 
   /// The VM will say when it ends. It gets no socket before that.
-  // ponytail: one that dies before stays in the ledger, with no socket. That
-  // is the time of one message after its first open.
   bool ready = false;
 
   final Map<int, _Slot> slots = <int, _Slot>{};
@@ -373,15 +392,17 @@ final class _Link {
   final Map<int, _Link> askers = <int, _Link>{};
 }
 
-/// The right to have one connection, and its socket.
+/// The right to have one connection, its socket and its [Tls] object.
 final class _Slot {
-  _Slot(this.id, this.seat);
+  _Slot(this.id, _LinkSeat this.seat) : pool = seat.pool;
+
+  final _Pool pool;
 
   /// Another one for each link that has it, and never used again, unlike the
   /// number of a socket.
   int id;
 
-  /// null: it is parked in the pool
+  /// null: no link has it
   _LinkSeat? seat;
 
   List<InternetAddress> addresses = const <InternetAddress>[];
@@ -389,6 +410,14 @@ final class _Slot {
   /// the next address
   int at = 0;
   int fd = -1;
+
+  /// Null for plain text. It is lent to the link that has the slot, so this
+  /// isolate only lends it again or closes it. Both only when that link said
+  /// that it closed its loan, or ended.
+  Tls? tls;
+
+  /// see [Say.key]
+  Uint8List? key;
   bool gone = false;
 
   /// When it started, and when a parked one was used last. On the clock of
@@ -447,6 +476,9 @@ final class _Pool {
   /// The lookup of the host. Null before the first one, and after a connect
   /// that failed: the address can be another one now.
   Future<List<InternetAddress>>? addresses;
+
+  /// null before the first connection with TLS
+  Ssl? ssl;
 }
 
 /// What one isolate opened under one handle.
@@ -528,18 +560,27 @@ final class Keeper {
       case [Say.redial, int id, int slot, String why]:
         _Slot? known = _links[id]?.slots[slot];
         if (known != null) _redial(known, why);
-      case [Say.lost, int id, int slot, bool stale, bool young]:
+      case [Say.lost, int id, int slot, bool stale, bool young, bool running]:
         _Slot? known = _links[id]?.slots[slot];
         if (known == null) return;
         _LinkSeat seat = known.seat!;
         if (stale) seat.pool.addresses = null;
         // it would fail again, and again: the next one is for a request
         if (young) seat.greedy = false;
-        _free(known);
+        young ? _free(known) : _leave(known, running: running);
         _balance(seat.pool);
-      case [Say.give, int id, int slot, int last, TransferableTypedData state]:
+      case [
+        Say.give,
+        int id,
+        int slot,
+        int last,
+        bool secure,
+        TransferableTypedData state,
+      ]:
         _Slot? known = _links[id]?.slots[slot];
-        if (known != null) _park(known, last, state);
+        if (known != null) _park(known, last, secure, state);
+      case [Say.key, int id, int slot, Uint8List key]:
+        _links[id]?.slots[slot]?.key = key;
     }
   }
 
@@ -552,7 +593,15 @@ final class Keeper {
     }
     _links[link.id] = link;
     link.port.send(<Object>[Say.welcome, _port.sendPort]);
+    _watch(link);
   }
+
+  /// The VM says the end of a link only when it is ready. One that ended before
+  /// that has no port any more.
+  void _watch(_Link link) => Timer(const Duration(seconds: 1), () {
+    if (link.ready || !identical(_links[link.id], link)) return;
+    KeeperPort.post(link.id, 0) ? _watch(link) : _end(link);
+  });
 
   static const List<Object> _refused = <Object>[Say.refused];
 
@@ -658,6 +707,8 @@ final class Keeper {
     if (--pool.refs > 0) return;
     pool.closed = true;
     pool.timer?.cancel();
+    pool.ssl?.close();
+    pool.ssl = null;
     _pools.remove(pool.id);
     _byKey.remove(pool.settings.key);
     pool.oldHandles.forEach(_handles.remove);
@@ -678,11 +729,13 @@ final class Keeper {
   void _balance(_Pool pool) {
     if (pool.closed) return;
     Shares shares = pool.shares;
-    while (pool.parked.isNotEmpty || pool.open < shares.max) {
+    while (true) {
       Seat? seat = shares.next();
       if (seat == null) break;
+      _Slot? slot = _takeParked(pool);
+      if (slot == null && pool.open >= shares.max) break;
       shares.gave(seat);
-      _give(pool, seat as _LinkSeat);
+      _give(pool, seat as _LinkSeat, slot);
     }
     for (_LinkSeat seat in pool.seats.values) {
       if (!seat.ready || seat.wanted == 0 || seat.greedy) continue;
@@ -699,36 +752,45 @@ final class Keeper {
     }
   }
 
-  /// A parked connection for [seat], or a new one.
-  void _give(_Pool pool, _LinkSeat seat) {
-    _Link link = seat.link;
-    int id = ++_lastSlot;
+  /// The parked connection that was used last. Ends the ones that are bad.
+  _Slot? _takeParked(_Pool pool) {
     while (pool.parked.isNotEmpty) {
       _Slot slot = pool.parked.last;
-      if (_isOver(pool, slot, Timeline.now) || !_isQuiet(slot.fd)) {
-        _unpark(pool, slot);
-        continue;
+      if (!_isOver(pool, slot, Timeline.now) && _isQuiet(slot.fd)) {
+        return pool.parked.removeLast();
       }
-      pool.parked.removeLast();
-      slot
-        ..id = id
-        ..seat = seat;
-      link.slots[id] = slot;
-      link.port.send(<Object>[
-        Say.take,
-        pool.id,
-        id,
-        slot.fd,
-        slot.address,
-        slot.born,
-        slot.last,
-        slot.state!,
-      ]);
-      slot.state = null;
+      _unpark(pool, slot);
+    }
+    return null;
+  }
+
+  /// A connection for [seat]: the parked one in [slot], or null for a new one.
+  void _give(_Pool pool, _LinkSeat seat, _Slot? slot) {
+    _Link link = seat.link;
+    int id = ++_lastSlot;
+    if (slot == null) {
+      pool.open++;
+      _start(link.slots[id] = _Slot(id, seat));
       return;
     }
-    pool.open++;
-    _start(link.slots[id] = _Slot(id, seat));
+    slot
+      ..id = id
+      ..seat = seat;
+    link.slots[id] = slot;
+    link.port.send(<Object?>[
+      Say.take,
+      pool.id,
+      id,
+      slot.fd,
+      slot.address,
+      // the link before closed its loan, see [Say.give]
+      slot.tls?.lend() ?? 0,
+      slot.key,
+      slot.born,
+      slot.last,
+      slot.state,
+    ]);
+    slot.state = null;
   }
 
   /// Nothing came on the socket since its link gave it: it is open, and the
@@ -750,16 +812,18 @@ final class Keeper {
     );
   }
 
-  void _park(_Slot slot, int last, TransferableTypedData state) {
-    _LinkSeat seat = slot.seat!;
-    _Pool pool = seat.pool;
-    if (pool.closed) return _free(slot);
-    seat.link.slots.remove(slot.id);
-    seat.held--;
+  void _park(_Slot slot, int last, bool secure, TransferableTypedData state) {
+    _Pool pool = slot.pool;
+    if (pool.closed) return _leave(slot);
+    _detach(slot);
     slot
-      ..seat = null
       ..last = last
       ..state = state;
+    if (!secure) {
+      // `prefer`, and the server has no TLS
+      slot.tls?.close();
+      slot.tls = null;
+    }
     pool.parked.add(slot);
     _balance(pool);
     _retire(pool);
@@ -767,10 +831,8 @@ final class Keeper {
 
   /// A parked connection ends.
   void _unpark(_Pool pool, _Slot slot) {
-    slot.gone = true;
-    _closeSocket(slot);
     pool.parked.remove(slot);
-    pool.open--;
+    _leave(slot);
   }
 
   /// Closes the parked connections that are over their time.
@@ -793,61 +855,93 @@ final class Keeper {
     );
   }
 
-  /// The end of a slot that a link has. Then its place is for others, see
-  /// [_balance].
+  /// The link of [slot] does not have it any more.
+  void _detach(_Slot slot) {
+    _LinkSeat? seat = slot.seat;
+    if (seat == null) return;
+    slot.seat = null;
+    seat.link.slots.remove(slot.id);
+    seat.held--;
+  }
+
+  /// The end of a slot. Then its place is for others, see [_balance].
   void _free(_Slot slot) {
     if (slot.gone) return;
     slot.gone = true;
+    _detach(slot);
     _closeSocket(slot);
-    _LinkSeat seat = slot.seat!;
-    seat.link.slots.remove(slot.id);
-    seat.held--;
-    seat.pool.open--;
+    slot.pool.open--;
   }
 
-  /// How long the slot of a dead link waits for the server.
-  static const Duration _leaveTime = Duration(seconds: 5);
-  static const Duration _leaveStep = Duration(milliseconds: 2);
-
-  /// what a dead link did not read
-  final Uint8List _rest = Uint8List(65536);
-
-  /// The end of a slot whose link is dead. The server sees the end of a
-  /// connection only after the statement that runs there. Until then it still
-  /// counts, or the server would have more than `max`.
-  // ponytail: looks each 2 ms, and after 5 s the place is free with no answer
-  // of the server. A cancel request would end a long statement earlier.
-  void _leave(_Slot slot) {
-    // an error: the connect did not end, or the connection is broken
-    if (slot.fd < 0 || c.shutdownWrite(slot.fd) != 0) return _free(slot);
-    _drain(slot, Stopwatch()..start());
-  }
-
-  void _drain(_Slot slot, Stopwatch time) {
-    int got = 1;
-    // a limit: the other links wait
-    for (int i = 0; i < 16 && got > 0; i++) {
-      got = c.recv(slot.fd, _rest, _rest.length);
-    }
-    bool open = got > 0 || (got < 0 && c.isWait(c.errno()));
-    if (open && time.elapsed < _leaveTime) {
-      Timer(_leaveStep, () => _drain(slot, time));
-      return;
-    }
-    _free(slot);
-    _balance(slot.seat!.pool);
-  }
-
+  /// Nobody else uses the [Tls] object and the socket now.
   void _closeSocket(_Slot slot) {
+    slot.tls?.close();
+    slot.tls = null;
     if (slot.fd < 0) return;
     c.closeSocket(slot.fd);
     slot.fd = -1;
   }
 
+  /// How long the place of an ended connection waits for the server.
+  static const Duration _leaveTime = Duration(seconds: 5);
+  static const Duration _leaveStep = Duration(milliseconds: 2);
+
+  /// A statement of a dead link can go on for this long.
+  static const Duration _graceTime = Duration(milliseconds: 100);
+
+  /// A cancel stops only what runs now, and more can wait behind it.
+  static const Duration _cancelAgain = Duration(milliseconds: 50);
+
+  /// As [_free], but the place stays taken until the server ended the
+  /// connection too. It sees the end only after the statement that runs, and
+  /// would have more than `max` connections until then. [running]: stop it now.
+  void _leave(_Slot slot, {bool running = false}) {
+    _detach(slot);
+    // an error: the connect did not end, or the connection is broken
+    if (slot.fd < 0 || c.shutdownWrite(slot.fd) != 0 || _isEnded(slot.fd)) {
+      return _free(slot);
+    }
+    _waitForEnd(slot, running ? Duration.zero : _graceTime);
+  }
+
+  // ponytail: looks each 2 ms. After 5 s with no answer of the server the place
+  // is free: a server that is not there must not block the pool.
+  Future<void> _waitForEnd(_Slot slot, Duration cancelAt) async {
+    Uint8List? key = slot.key;
+    bool cancelling = key == null;
+    Stopwatch time = Stopwatch()..start();
+    while (time.elapsed < _leaveTime) {
+      await Future<void>.delayed(_leaveStep);
+      if (_isEnded(slot.fd)) break;
+      if (cancelling || time.elapsed < cancelAt) continue;
+      cancelling = true;
+      int port = slot.pool.settings.config.port;
+      CancelRequest.send(slot.address, port, key!).whenComplete(() {
+        cancelling = false;
+        cancelAt = time.elapsed + _cancelAgain;
+      }).ignore();
+    }
+    _free(slot);
+    _balance(slot.pool);
+  }
+
+  /// what nobody reads any more
+  final Uint8List _rest = Uint8List(65536);
+
+  /// The other side closed [fd], or it is broken. Drops what came.
+  bool _isEnded(int fd) {
+    int got = 1;
+    // a limit: the links wait
+    for (int i = 0; i < 16 && got > 0; i++) {
+      got = c.recv(fd, _rest, _rest.length);
+    }
+    return got == 0 || got < 0 && !c.isWait(c.errno());
+  }
+
   // ---- sockets ----
 
   Future<void> _start(_Slot slot) async {
-    _Pool pool = slot.seat!.pool;
+    _Pool pool = slot.pool;
     String why = 'no address';
     try {
       slot.addresses = await (pool.addresses ??= _lookup(pool.settings.config));
@@ -891,7 +985,7 @@ final class Keeper {
   void _dial(_Slot slot, String why, bool first) {
     _LinkSeat seat = slot.seat!;
     _Pool pool = seat.pool;
-    int port = pool.settings.config.port;
+    LoginConfig config = pool.settings.config;
     while (slot.at < slot.addresses.length) {
       InternetAddress address = slot.addresses[slot.at++];
       int fd = address.type == InternetAddressType.unix
@@ -904,7 +998,7 @@ final class Keeper {
       slot.fd = fd;
       int error;
       try {
-        error = c.connectTo(fd, c.SocketAddress.encode(address, port));
+        error = c.connectTo(fd, c.SocketAddress.encode(address, config.port));
       } on OSError catch (e) {
         // the path of a Unix socket is too long
         error = -1;
@@ -915,18 +1009,49 @@ final class Keeper {
         _closeSocket(slot);
         continue;
       }
+      int ticket = 0;
+      if (pool.settings.usesTls) {
+        try {
+          Tls tls = slot.tls = (pool.ssl ??= _sslOf(pool.settings)).connect();
+          ticket = tls.lend();
+        } on Object catch (e) {
+          // eg. the file of the certificates changed since the open
+          String text = switch (e) {
+            TlsException() => Ssl.textOf(e),
+            PgException() => e.message,
+            _ => '$e',
+          };
+          return _fail(slot, config.tlsError(text));
+        }
+      }
       return seat.link.port.send(
         first
-            ? <Object>[Say.grant, pool.id, slot.id, fd, slot.address]
-            : <Object>[Say.dial, slot.id, fd, slot.address],
+            ? <Object>[Say.grant, pool.id, slot.id, fd, slot.address, ticket]
+            : <Object>[Say.dial, slot.id, fd, slot.address, ticket],
       );
     }
     // the name can have another address by now
     pool.addresses = null;
+    _fail(slot, config.error(why));
+  }
+
+  // ponytail: reads the certificates here, once for each pool. The other links
+  // wait for that long.
+  static Ssl _sslOf(PoolSettings settings) =>
+      Ssl(settings.config.host, settings.sslMode, settings.rootCert);
+
+  /// [slot] gets no connection.
+  void _fail(_Slot slot, PgException error) {
+    _LinkSeat seat = slot.seat!;
     // else the next one would fail at once, and so on
     seat.greedy = false;
-    seat.link.port.send(<Object>[Say.failed, pool.id, slot.id, why]);
+    seat.link.port.send(<Object>[
+      Say.failed,
+      slot.pool.id,
+      slot.id,
+      error.message,
+    ]);
     _free(slot);
-    _balance(pool);
+    _balance(slot.pool);
   }
 }

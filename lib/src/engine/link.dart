@@ -68,18 +68,24 @@ final class _Link {
   }
 
   /// [conn] is gone, see [_Conn._leaveSocket]. [stale]: the host can have
-  /// another address. [young]: it was never ready.
-  void lost(_Conn conn, {required bool stale, required bool young}) {
+  /// another address. [young]: it was never ready. [running]: a request has no
+  /// answer.
+  void lost(
+    _Conn conn, {
+    required bool stale,
+    required bool young,
+    required bool running,
+  }) {
     _slots.remove(conn.slot);
     // the keeper does the same, see [Say.full]
     if (young) conn.pool.full = false;
-    send(Say.lost, <Object>[conn.slot, stale, young]);
+    send(Say.lost, <Object>[conn.slot, stale, young, running]);
   }
 
   /// The connection of [slot] is for others now. See [_Conn.give].
-  void give(int slot, int last, TransferableTypedData state) {
+  void give(int slot, int last, bool secure, TransferableTypedData state) {
     _slots.remove(slot);
-    send(Say.give, <Object>[slot, last, state]);
+    send(Say.give, <Object>[slot, last, secure, state]);
   }
 
   // ---- from the keeper ----
@@ -98,9 +104,9 @@ final class _Link {
       case [Say.gone, int handle]:
         _Pool? pool = asked.remove(handle);
         if (pool != null) _engine.drop(pool);
-      case [Say.grant, int id, int slot, int fd, String address]:
+      case [Say.grant, int id, int slot, int fd, String address, int ticket]:
         _Conn? conn = _granted(pools[id], slot);
-        conn?.dial(fd, address);
+        conn?.dial(fd, address, ticket);
         _use(conn);
       case [
         Say.take,
@@ -108,21 +114,29 @@ final class _Link {
         int slot,
         int fd,
         String address,
+        int ticket,
+        Uint8List? cancelKey,
         int born,
         int last,
         TransferableTypedData state,
       ]:
         _Conn? conn = _granted(pools[id], slot, born, last);
         try {
-          conn?.take(fd, address, state.materialize().asUint8List());
+          conn?.take(
+            fd,
+            address,
+            ticket,
+            cancelKey,
+            state.materialize().asUint8List(),
+          );
         } on Object {
           // never from this package, and then a new one is better
           return conn?.close();
         }
         _use(conn);
-      case [Say.dial, int slot, int fd, String address]:
+      case [Say.dial, int slot, int fd, String address, int ticket]:
         // null: it is lost already, and the keeper gets that message next
-        _slots[slot]?.dial(fd, address);
+        _slots[slot]?.dial(fd, address, ticket);
       case [Say.failed, int id, int slot, String why]:
         _failed(pools[id], _slots.remove(slot), why);
       case [Say.full, int id]:
@@ -193,16 +207,7 @@ final class _Link {
   void _answer(int handle, _Pool pool, int id, String key, int schema) {
     // the pool of another isolate, with no settings yet
     if (pool.settings == null && !pools.containsKey(id)) {
-      try {
-        PoolSettings settings = PoolSettings.parse(key);
-        pool.use(settings, _Ssl.of(settings));
-      } on Object catch (e) {
-        // eg. no file with the certificates here. The next request tries again.
-        while (pool.queue.isNotEmpty) {
-          pool.queue.removeFirst().fail(e);
-        }
-        return;
-      }
+      pool.use(PoolSettings.parse(key));
       for (_Request request in pool.queue) {
         _engine.dueAt(request.at + pool.timeout);
       }
@@ -214,7 +219,7 @@ final class _Link {
   _Conn? _granted(_Pool? pool, int slot, [int? born, int last = 0]) {
     if (pool == null) {
       // not after a [Say.shut], but a socket must never be lost
-      send(Say.lost, <Object>[slot, false, false]);
+      send(Say.lost, <Object>[slot, false, false, false]);
       return null;
     }
     pool.got(works: true);
@@ -254,12 +259,12 @@ final class _Link {
       // the keeper took its slot
       conn.slot = 0;
       conn.pool.full = false;
-      return conn.lost(conn.pool.config.error(why));
+      return conn.lost(PgException(why));
     }
     if (pool == null) return;
     pool.got(works: false);
     if (pool.queue.isNotEmpty) {
-      pool.queue.removeFirst().fail(pool.config.error(why));
+      pool.queue.removeFirst().fail(PgException(why));
     }
     pool.settle();
   }
