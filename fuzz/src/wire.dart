@@ -2,6 +2,8 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'fake_server.dart';
+
 /// The files of `fuzz/corpus/[name]`, in the order of their names.
 List<Uint8List> seedFiles(String name) {
   List<File> files = Directory('fuzz/corpus/$name')
@@ -11,6 +13,39 @@ List<Uint8List> seedFiles(String name) {
   files.sort((File a, File b) => a.path.compareTo(b.path));
   return <Uint8List>[for (File f in files) f.readAsBytesSync()];
 }
+
+/// Throws when the seed [file] does not give [want] in the result of its first
+/// request. [head]: the bytes before those of the server. A target that only
+/// compares two runs is also clean when each request fails, eg. with no login:
+/// this check runs first.
+Future<void> mustGive(
+  FakeServer server,
+  String file,
+  int head,
+  String want,
+) async {
+  Uint8List input = File('fuzz/corpus/$file').readAsBytesSync();
+  Uint8List stream = Uint8List.sublistView(input, head);
+  List<int> setup = <int>[head > 2 ? input[2] : 0];
+  for (int piece in <int>[stream.length, 7]) {
+    String got = (await server.run(setup, stream, piece)).single;
+    if (!got.contains(want)) {
+      throw StateError(
+        'the target is broken: $file in pieces of $piece bytes gives\n$got\n'
+        'and not\n$want',
+      );
+    }
+  }
+}
+
+/// A part of the rows of the seeds `real_types` and `trust_rows`.
+const String typesRow =
+    'rows: [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, '
+    'w, x, y, z, aa, ab, ac, ad, ae, af, ag, ah, ai, aj, ak, al, am] '
+    '[{a: 1, b: -2, c: 3, d: 1.5, e: true, f: hé, g: -10.20, h: null, '
+    'i: {x: [1, 2.5, é], y: {z: null}}, j: [1, 2], k: [[1, null], [3, 4]], '
+    'l: 2024-05-06 00:00:00.000Z, m: 2024-05-06 07:08:09.000Z, n: , '
+    'o: [1.5, 20000], p: a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,';
 
 /// The size of the pieces that byte 0 asks for: 1 to 64 bytes, but at most
 /// 64 pieces, so a long input does not take long.

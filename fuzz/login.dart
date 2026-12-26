@@ -9,7 +9,8 @@ import 'src/wire.dart';
 /// clear text password, MD5 and SCRAM requests, the key, an error), then
 /// the first answers. Input: byte 0 the size of the pieces, byte 1 how many
 /// queries wait for the login (1 to 3), then the bytes of the server. The
-/// checks are those of the replies target.
+/// checks are those of the replies target. Before the run, a seed must log in
+/// and give its rows.
 // ponytail: the server does not know the nonce of the client, so SCRAM ends
 // at the challenge. test/bad_server_test.dart has the steps after it.
 class LoginTarget extends AsyncFuzzTarget {
@@ -21,7 +22,11 @@ class LoginTarget extends AsyncFuzzTarget {
   String get name => 'login';
 
   @override
-  Future<void> setUp() => server.start();
+  Future<void> setUp() async {
+    await server.start();
+    // a login with no password, then rows
+    await mustGive(server, 'login/trust_rows', 2, typesRow);
+  }
 
   @override
   Future<void> recover() async {
