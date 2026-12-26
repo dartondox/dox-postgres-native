@@ -51,7 +51,8 @@ jobs:
 
   # The sockets and the poller are other code on each system (kqueue on
   # macOS, WSAPoll on Windows), so the tests run there too. These runners
-  # have no docker: Postgres runs on the runner, and the TLS tests skip.
+  # have no docker: Postgres runs on the runner. A second one has TLS on, and
+  # the TLS tests use it (DB_TLS_DIR and DB_TLS_PORT, see test/tls_server.dart).
   test-os:
     if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')
     strategy:
@@ -67,31 +68,69 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # openssl of brew: the one of macOS does not know all the options
       - name: Install Postgres 16 (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install postgresql@16
+          brew install postgresql@16 openssl@3
           echo "$(brew --prefix postgresql@16)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
       # the Windows runner has Postgres: PGBIN is its folder
       - name: Find Postgres (Windows)
         if: runner.os == 'Windows'
         run: echo "$PGBIN" >> "$GITHUB_PATH"
-      # the same user, password and login method (SCRAM) as the docker image
-      - name: Start Postgres
+      # The files that test/tls_server.dart makes for its own server: a CA
+      # (ca.crt), a certificate of it for localhost, and another CA with the
+      # same name (false.crt).
+      - name: Make the TLS certificates
+        working-directory: ${{ runner.temp }}
+        env:
+          # Git Bash must not make a path of /CN=...
+          MSYS_NO_PATHCONV: 1
         run: |
-          echo postgres > "$RUNNER_TEMP/pw"
-          initdb -D "$RUNNER_TEMP/pg" -U postgres --pwfile="$RUNNER_TEMP/pw" \
-            --auth=scram-sha-256 -E UTF8 --locale=C
-          pg_ctl -D "$RUNNER_TEMP/pg" -l "$RUNNER_TEMP/pg.log" -o "-p 5432" -w start
+          mkdir tls
+          cd tls
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 2 \
+            -subj '/CN=dpg test CA' -addext basicConstraints=critical,CA:TRUE \
+            -addext keyUsage=critical,keyCertSign,cRLSign
+          openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj '/CN=localhost'
+          printf 'subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n' > ext.cnf
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+            -out server.crt -days 2 -extfile ext.cnf
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout false.key -out false.crt -days 2 \
+            -subj '/CN=dpg test CA' -addext basicConstraints=critical,CA:TRUE \
+            -addext keyUsage=critical,keyCertSign,cRLSign \
+            -addext subjectKeyIdentifier=none -addext authorityKeyIdentifier=none
+      # The same user, password and login method (SCRAM) as the docker image.
+      # Two servers: one test needs a server without TLS. On port 5433 TLS is
+      # on: server.crt and server.key in the data folder are the defaults of
+      # Postgres.
+      - name: Start Postgres
+        working-directory: ${{ runner.temp }}
+        run: |
+          echo postgres > pw
+          for name in pg pg-tls; do
+            initdb -D "$name" -U postgres --pwfile=pw --auth=scram-sha-256 -E UTF8 --locale=C
+          done
+          cp tls/server.crt tls/server.key pg-tls/
+          chmod 600 pg-tls/server.key
+          echo "ssl = on" >> pg-tls/postgresql.conf
+          pg_ctl -D pg -l pg.log -o "-p 5432" -w start
+          pg_ctl -D pg-tls -l pg-tls.log -o "-p 5433" -w start
       - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
         with:
           sdk: stable
       - run: dart pub get
       - name: Dart tests
-        run: DB_PORT=5432 dart test --concurrency=1
+        env:
+          DB_PORT: 5432
+          DB_TLS_DIR: ${{ runner.temp }}/tls
+          DB_TLS_PORT: 5433
+        run: dart test --concurrency=1
       - name: The log of Postgres
         if: failure()
-        run: cat "$RUNNER_TEMP/pg.log"
+        working-directory: ${{ runner.temp }}
+        run: cat pg.log pg-tls.log
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
