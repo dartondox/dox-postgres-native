@@ -10,6 +10,10 @@
 - Changed: `sslMode: verify-ca` without `sslRootCert` now also checks the host name, as `verify-full` does. With the public certificate authorities, a check without the name is not safe. With `sslRootCert`, `verify-ca` checks only the chain, as before.
 - Changed: when an isolate is killed, the driver cancels its query on the server after 100 ms at most. Before, the query ran to its end. Thus a long write of a killed isolate is rolled back.
 - Changed: an isolate that runs long synchronous code keeps its idle connections until it returns to its event loop.
+- Changed: `requestTimeout` now also includes the time that a connection uses to start (the connect, TLS and the login). Before, a request could wait up to 15 s for a host that does not answer.
+- Changed: the driver looks up a host name again after a connection ends because of `maxConnectionAge`, and after a connect that failed. Thus it follows a DNS change after a failover. If the lookup fails, the driver uses the last good addresses.
+- Changed: if a host has more than one address, each address gets a part of the connect time.
+- New: TCP keepalive is on for the connections. The first probe goes after 60 s with no data, then one probe each 10 s. After 6 probes with no answer, the connection ends. Unix sockets have no keepalive.
 - Changed: the driver does not read the environment variable `SSL_CERT_FILE`. Use `sslRootCert`.
 - Changed: a SCRAM login with more than 1,000,000 rounds is refused. The rounds come from the server, and they block the isolate.
 - Changed: a value with a wrong length for its type fails its query with a `PgException` (`can not read the result`). The connection and the other queries continue.
