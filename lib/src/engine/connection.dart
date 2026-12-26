@@ -131,9 +131,6 @@ final class _Conn extends _ParamWriter {
   /// null: plain text
   _Secure? _tls;
 
-  /// see [_Ssl.learn]
-  bool _learned = false;
-
   /// the process id and the secret of the server, for a CancelRequest
   Uint8List? _key;
 
@@ -282,11 +279,11 @@ final class _Conn extends _ParamWriter {
     _Engine.instance.link.give(slot, _last, moved);
   }
 
-  /// Gives the socket back for one to the next address, or with [same] to the
-  /// same one. [why]: what this one said.
-  void _redial(String why, {bool same = false}) {
+  /// Gives the socket back for one to the next address. [why]: what this one
+  /// said.
+  void _redial(String why) {
     _leaveSocket();
-    _Engine.instance.link.send(Say.redial, <Object>[slot, why, same]);
+    _Engine.instance.link.send(Say.redial, <Object>[slot, why]);
   }
 
   void _dialed(int events) {
@@ -340,7 +337,13 @@ final class _Conn extends _ParamWriter {
       case 0x53: // S
         try {
           _tls = _Secure(
-            Tls.client(ssl.context, ssl.name.name, ip: ssl.name.ip, asks: true),
+            Tls.client(
+              ssl.context,
+              ssl.name.name,
+              ip: ssl.name.ip,
+              asks: true,
+              anyName: ssl.anyName,
+            ),
             _fd,
           );
         } on TlsException catch (e) {
@@ -408,13 +411,6 @@ final class _Conn extends _ParamWriter {
 
   /// The certificate is bad.
   void _refused(int error) {
-    if (!_learned && pool.ssl!.learn(error, _tls!.tls.certificate)) {
-      _learned = true;
-      _reset();
-      _blocked = false;
-      state = dialing;
-      return _redial('no address', same: true);
-    }
     lost(pool.config.tlsError(_Ssl.why(error, 'bad certificate ($error)')));
   }
 

@@ -51,7 +51,7 @@ abstract final class Say {
   /// see `Seat.want`
   static const int want = 7;
 
-  /// slot, why: the connect failed. true: the same address again.
+  /// slot, why: the connect failed
   static const int redial = 8;
 
   /// slot: the connection ended. true: look up the host again. true: it was
@@ -525,9 +525,9 @@ final class Keeper {
         if (seat == null) return;
         seat.greedy = false;
         _balance(seat.pool);
-      case [Say.redial, int id, int slot, String why, bool same]:
+      case [Say.redial, int id, int slot, String why]:
         _Slot? known = _links[id]?.slots[slot];
-        if (known != null) _redial(known, why, same);
+        if (known != null) _redial(known, why);
       case [Say.lost, int id, int slot, bool stale, bool young]:
         _Slot? known = _links[id]?.slots[slot];
         if (known == null) return;
@@ -881,9 +881,8 @@ final class Keeper {
         : await InternetAddress.lookup(host).timeout(_lookupTime);
   }
 
-  void _redial(_Slot slot, String why, bool same) {
+  void _redial(_Slot slot, String why) {
     _closeSocket(slot);
-    if (same && slot.at > 0) slot.at--;
     _dial(slot, why, false);
   }
 

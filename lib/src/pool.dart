@@ -10,8 +10,7 @@ import 'dart:io'
         InternetAddress,
         InternetAddressType,
         Socket,
-        TlsException,
-        X509Certificate;
+        TlsException;
 import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
@@ -156,9 +155,10 @@ class PgNativePool {
   /// trust, like libpq `sslrootcert`. Eg. the CA bundle of AWS RDS, or the
   /// CA of a self-signed dev setup. With it, `verify-ca` and `verify-full`
   /// trust only the certificates in that file. Without it, they use the
-  /// Mozilla roots and the roots of the system. `prefer` and `require` do
-  /// not use it. A file that is missing or has no valid certificate throws
-  /// [PgException].
+  /// Mozilla roots and the roots of the system. Then `verify-ca` also checks
+  /// the host name, because a public authority signs certificates for all
+  /// names. `prefer` and `require` do not use the file. A file that is missing
+  /// or has no valid certificate throws [PgException].
   ///
   /// [requestTimeout] is the longest wait for one request: a free
   /// connection, the connect and the query. Over it the request fails with

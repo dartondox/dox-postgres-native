@@ -14,13 +14,11 @@ final class _Ssl {
 
   /// Throws [PgException] when it can not use the file [rootCert].
   _Ssl(LoginConfig config, this._mode, String rootCert)
-    : name = _nameOf(config.host) {
+    : name = _nameOf(config.host),
+      anyName = _mode == 'verify-ca' && rootCert.isNotEmpty {
     try {
-      context = TlsContext();
-      if (!checks) {
-        context.strict();
-        return;
-      }
+      context = TlsContext()..strict();
+      if (!checks) return;
       if (rootCert.isNotEmpty) {
         _trustFile(rootCert);
       } else {
@@ -31,8 +29,6 @@ final class _Ssl {
           // the bundled ones are there
         }
       }
-      // [_ServerName] can come from an old certificate here, see [learn]
-      if (_mode != 'verify-ca') context.strict();
     } on TlsException catch (e) {
       throw PgException(_text(e));
     }
@@ -41,8 +37,12 @@ final class _Ssl {
   final String _mode;
   late final TlsContext context;
 
-  /// `verify-ca`: it can be another one than the host, see [learn].
-  _ServerName name;
+  final _ServerName name;
+
+  /// `verify-ca` with the own CA file: the certificate can have any name. With
+  /// the public authorities it must be the name of the host, as for
+  /// `verify-full`: anyone can get a certificate of them, for another name.
+  final bool anyName;
 
   /// no plain text when the server has no TLS
   bool get required => _mode != 'prefer';
@@ -98,78 +98,6 @@ final class _Ssl {
     };
     return reason == null ? text.trim() : 'invalid peer certificate: $reason';
   }
-
-  /// `verify-ca`: the certificate has another name than [name]. Takes its name.
-  /// True: connect again, then the check is for that name.
-  ///
-  /// The check of the name comes before the check of the signatures. So a
-  /// certificate with [error] can be a false one, and must not be taken. A new
-  /// handshake with the name that it has does the whole check.
-  bool learn(int error, X509Certificate? certificate) {
-    if (_mode != 'verify-ca' || !_otherName.contains(error)) return false;
-    _ServerName? found = certificate == null ? null : _nameIn(certificate);
-    if (found == null) return false;
-    name = found;
-    return true;
-  }
-
-  /// A name of [certificate]: the first one in its subjectAltName, else its
-  /// common name.
-  ///
-  // ponytail: it looks for the bytes of the extension, and does not read all
-  // the DER. A wrong name only makes the next check fail.
-  static _ServerName? _nameIn(X509Certificate certificate) {
-    Uint8List der = certificate.der;
-    // the OID 2.5.29.17
-    const List<int> oid = <int>[0x06, 0x03, 0x55, 0x1d, 0x11];
-    for (int i = 0; i + oid.length < der.length; i++) {
-      int same = 0;
-      while (same < oid.length && der[i + same] == oid[same]) {
-        same++;
-      }
-      if (same < oid.length) continue;
-      int at = i + oid.length;
-      if (der[at] == 0x01) at += 3; // "critical"
-      (int, int)? value = _tag(der, at, 0x04);
-      value = value == null ? null : _tag(der, value.$1, 0x30);
-      if (value == null) return null;
-      int p = value.$1;
-      while (p < value.$2) {
-        (int, int)? item = _tag(der, p, der[p]);
-        if (item == null) return null;
-        Uint8List bytes = der.sublist(item.$1, item.$2);
-        if (der[p] == 0x82 && bytes.isNotEmpty) return _concrete(bytes);
-        if (der[p] == 0x87) return (name: bytes, ip: true);
-        p = item.$2;
-      }
-      return null;
-    }
-    String subject = certificate.subject;
-    int at = subject.lastIndexOf('/CN=');
-    if (at < 0) return null;
-    return _concrete(utf8.encode(subject.substring(at + 4).split('/').first));
-  }
-
-  /// The start and the end of the value at [at], when it has the type [type].
-  static (int, int)? _tag(Uint8List der, int at, int type) {
-    if (at + 2 > der.length || der[at] != type) return null;
-    int length = der[at + 1];
-    int from = at + 2;
-    if (length > 0x80) {
-      int bytes = length - 0x80;
-      if (bytes > 3 || from + bytes > der.length) return null;
-      length = 0;
-      for (int i = 0; i < bytes; i++) {
-        length = length << 8 | der[from++];
-      }
-    }
-    return from + length > der.length ? null : (from, from + length);
-  }
-
-  /// `*.example.com` is for each name with one more label.
-  static _ServerName _concrete(Uint8List name) => name[0] == 0x2a
-      ? (name: Uint8List.fromList(<int>[0x78, ...name.skip(1)]), ip: false)
-      : (name: name, ip: false);
 }
 
 /// TLS on the socket of one connection.
