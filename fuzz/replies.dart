@@ -14,6 +14,7 @@ import 'src/wire.dart';
 ///   and none that no code catches.
 /// - The bytes all at once and in pieces give the same result, for the
 ///   requests up to the first stream.
+/// Before the run, two seeds from a real server must give their rows.
 /// The values of the rows go through the checks and the decoders of the
 /// result, so those are part of the target.
 class RepliesTarget extends AsyncFuzzTarget {
@@ -25,7 +26,17 @@ class RepliesTarget extends AsyncFuzzTarget {
   String get name => 'replies';
 
   @override
-  Future<void> setUp() => server.start();
+  Future<void> setUp() async {
+    await server.start();
+    await mustGive(server, 'replies/real_types', 3, typesRow);
+    await mustGive(
+      server,
+      'replies/real_stream_5_rows',
+      3,
+      'stream: [{g: 1, t: r1}, {g: 2, t: r2}, {g: 3, t: r3}, {g: 4, t: r4}, '
+          '{g: 5, t: r5}]',
+    );
+  }
 
   @override
   Future<void> recover() async {

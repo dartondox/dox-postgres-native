@@ -110,9 +110,17 @@ final class _Link {
       case [Say.gone, int handle]:
         _Pool? pool = asked.remove(handle);
         if (pool != null) _engine.drop(pool);
-      case [Say.grant, int id, int slot, int fd, String address, int ticket]:
+      case [
+        Say.grant,
+        int id,
+        int slot,
+        int fd,
+        String address,
+        int ticket,
+        int more,
+      ]:
         _Conn? conn = _granted(pools[id], slot);
-        conn?.dial(fd, address, ticket);
+        conn?.dial(fd, address, ticket, more);
         _use(conn);
       case [
         Say.take,
@@ -138,9 +146,9 @@ final class _Link {
           return;
         }
         _use(conn);
-      case [Say.dial, int slot, int fd, String address, int ticket]:
+      case [Say.dial, int slot, int fd, String address, int ticket, int more]:
         // null: it is lost already, and the keeper gets that message next
-        _slots[slot]?.dial(fd, address, ticket);
+        _slots[slot]?.dial(fd, address, ticket, more);
       case [Say.failed, int id, int slot, String why]:
         _failed(pools[id], _slots.remove(slot), why);
       case [Say.full, int id]:

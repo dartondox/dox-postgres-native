@@ -326,6 +326,104 @@ void _keeper() {
     ).timeout(const Duration(seconds: 60));
     expect('${result.stdout}', contains('ok'), reason: '${result.stderr}');
   });
+
+  for (var (String what, String name) in <(String, String)>[
+    ('an address with no answer leaves time for the next one', 'hole'),
+    ('a new address is used after the age of a connection', 'failover'),
+  ]) {
+    test(what, () async {
+      ProcessResult result = await Process.run(
+        Platform.resolvedExecutable,
+        <String>['run', 'test/fake_dns.dart', name],
+      ).timeout(const Duration(seconds: 60));
+      expect('${result.stdout}', contains('ok'), reason: '${result.stderr}');
+    });
+  }
+
+  test('a request fails at its own time while its connection starts', () async {
+    // no answer to the login
+    FakeServer server = await FakeServer.start((_, _, _, _) {});
+    PgNativePool pool = PgNativePool.open(
+      host: '127.0.0.1',
+      port: server.port,
+      user: 'u',
+      database: 'd',
+      maxConnections: 1,
+      requestTimeout: const Duration(seconds: 1),
+    );
+    Matcher late = throwsA(
+      isA<PgException>().having(
+        (PgException e) => e.message,
+        'message',
+        contains('timeout, no answer in 1 s'),
+      ),
+    );
+    Stopwatch time = Stopwatch()..start();
+    List<Future<void>> first = <Future<void>>[
+      expectLater(pool.query('SELECT 1'), late),
+      expectLater(pool.begin(), late),
+      expectLater(pool.stream('SELECT 1').toList(), late),
+    ];
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    int from = time.elapsedMilliseconds;
+    Future<int> second = expectLater(
+      pool.query('SELECT 2'),
+      late,
+    ).then((_) => time.elapsedMilliseconds - from);
+    await Future.wait(first);
+    expect(time.elapsedMilliseconds, inInclusiveRange(950, 1400));
+    // it came later, so it has its whole time
+    expect(await second, inInclusiveRange(950, 1400));
+    // the login that nobody waits for closes: the next request has a new one
+    int before = server.connections;
+    await expectLater(pool.query('SELECT 3'), late);
+    expect(server.connections, before + 1);
+    pool.close();
+    await server.stop();
+  });
+
+  test('a request behind a long stream fails at its own time', () async {
+    String app = 'dpg_behind_$pid';
+    PgNativePool pool = openPool(app, 1, const Duration(seconds: 1));
+    Matcher late = throwsA(
+      isA<PgException>().having(
+        (PgException e) => e.message,
+        'message',
+        contains('timeout, no answer in 1 s'),
+      ),
+    );
+    int tx = await pool.begin();
+    // each chunk comes in time, all of them take 2 s
+    Future<int> slow() async {
+      int rows = 0;
+      await for (PgNativeResult r in pool.stream(
+        'SELECT generate_series(1, 8) AS n',
+        transaction: tx,
+        chunkSize: 1,
+      )) {
+        rows += r.rows.length;
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+      return rows;
+    }
+
+    Future<int> first = slow();
+    Stopwatch time = Stopwatch()..start();
+    await expectLater(pool.query('SELECT 1', transaction: tx), late);
+    expect(time.elapsedMilliseconds, inInclusiveRange(950, 1500));
+    // it was not sent, so the stream and the transaction go on
+    expect(await first, 8);
+    PgNativeResult next = await pool.query('SELECT 2 AS n', transaction: tx);
+    expect(next.rows.single['n'], 2);
+    // With no commit the transaction would stay open: the connection closes.
+    Future<void> second = expectLater(slow(), late);
+    await expectLater(pool.commit(tx), late);
+    await second;
+    expect((await pool.query('SELECT 3 AS n')).rows.single['n'], 3);
+    expect(await count(app), 1);
+    pool.close();
+    await settle(app, 0);
+  });
 }
 
 /// What must be the same with TLS. [works]: the server is there.

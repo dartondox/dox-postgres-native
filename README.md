@@ -75,9 +75,11 @@ PgNativePool pool = PgNativePool.open(
 );
 ```
 
-- `requestTimeout` (default 300 s): the longest wait for one request (a free connection, the connect and the query). Over it, the request fails with a `PgException` that says `timeout`. A CancelRequest stops the query on the server, and its connection is closed. A transaction with no request for this long is rolled back.
-- `maxConnectionAge` (default: no limit): a connection older than this is closed when it is next free. It is never closed while a query or a transaction uses it. Once it is too old it takes no new query, so it is free soon also under steady load. A new one opens when it is needed. Useful behind a load balancer, or to follow a DNS change after a failover.
+- `requestTimeout` (default 300 s): the longest wait for one request (a free connection, the start of a connection and the query). Over it, the request fails with a `PgException` that says `timeout`. A CancelRequest stops the query on the server, and its connection is closed. A transaction with no request for this long is rolled back.
+- `maxConnectionAge` (default: no limit): a connection older than this is closed when it is next free. It is never closed while a query or a transaction uses it. Once it is too old it takes no new query, so it is free soon also under steady load. A new one opens when it is needed. Useful behind a load balancer, or to follow a DNS change after a failover: the driver looks up the host name again for the new connection.
 - `idleTimeout` (default: kept): a free connection that is not used for this long is closed. A new one opens when it is needed.
+
+TCP keepalive is on for each connection, with no setting. After 60 s with no data, the operating system sends a probe each 10 s. After 6 probes with no answer, the connection ends. Thus the driver finds a server that stopped without a message, also when no request waits. Unix sockets have no keepalive.
 
 `fromUrl` takes the same three. Isolates share one pool only when all settings are the same.
 
@@ -195,7 +197,13 @@ PgNativePool pool = PgNativePool.open(
 - `prefer` and `require` do not use it.
 
 TLS uses the TLS library of `dox_io` (`libdox_tls`). The build hook of `dox_io` gets that library, with no step from you. Read the [dox_io README](https://pub.dev/packages/dox_io) for the sources that the hook uses.
-Use `dart run`, `dart test` or `dart build cli`. `dart compile exe` does not run build hooks, so a program from it has no TLS library. Connections without TLS operate without the library.
+Connections without TLS do not use the library.
+
+## Build your program
+
+- `dart run` and `dart test` operate as usual.
+- For a release, use `dart build cli`. It writes the program into `build/cli/<system>/bundle/bin/` and the TLS library into `build/cli/<system>/bundle/lib/`. Keep the `bin` folder and the `lib` folder together.
+- `dart compile exe` and `dart compile aot-snapshot` do not build a program that uses this package. `dox_io` has a build hook, and Dart stops with this message: `'dart compile' does not support build hooks, use 'dart build' instead.`
 
 ## Features
 
