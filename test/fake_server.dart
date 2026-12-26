@@ -59,13 +59,13 @@ final class FakeServer {
 /// Between the driver and a real server. It counts the connections that are
 /// open at the server, so a moment with too many can not be missed.
 final class CountingProxy {
-  CountingProxy._(this._server, this._to) {
+  CountingProxy._(this._server, this._host, this._to) {
     _server.listen(_forward);
   }
 
   final ServerSocket _server;
   final int _to;
-  final String _host = Platform.environment['DB_HOST'] ?? 'localhost';
+  final String _host;
   int open = 0;
   int most = 0;
 
@@ -74,8 +74,8 @@ final class CountingProxy {
 
   int get port => _server.port;
 
-  static Future<CountingProxy> start(int to) async =>
-      CountingProxy._(await ServerSocket.bind('127.0.0.1', 0), to);
+  static Future<CountingProxy> start(String host, int to) async =>
+      CountingProxy._(await ServerSocket.bind('127.0.0.1', 0), host, to);
 
   Future<void> stop() => _server.close();
 

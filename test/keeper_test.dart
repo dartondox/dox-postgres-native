@@ -813,7 +813,7 @@ void _connections([bool Function()? works]) {
     if (skipped()) return;
     String app = 'dpg_kills_$pid';
     // it sees each connection, also one that lives between two looks
-    CountingProxy proxy = await CountingProxy.start(port);
+    CountingProxy proxy = await CountingProxy.start(host, port);
     PgNativePool pool = openPool(app, 3, const Duration(seconds: 300), proxy);
     await pool.query('SELECT 1');
     Random random = Random(7);

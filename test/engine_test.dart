@@ -206,7 +206,7 @@ void main() {
   test('a second try sends the values of the call', () async {
     PgNativePool one = open(max: 1);
     // other settings, or it is the same pool and shares the count of the DDL
-    PgNativePool other = open(max: 2);
+    PgNativePool other = open();
     await other.query('DROP TABLE IF EXISTS pgn_again');
     await other.query('CREATE TABLE pgn_again (n int, t text)');
     await other.query("INSERT INTO pgn_again VALUES (1, 'a'), (2, 'b')");
