@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:developer' show Timeline;
 import 'dart:ffi' show NativePort;
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:dox_postgres_native/dox_postgres_native.dart';
 import 'package:dox_postgres_native/src/engine/keeper.dart';
@@ -212,6 +214,9 @@ void main() {
     // the pool stays open until the last isolate closed it
     pool.close();
     expect((await same.query('SELECT 2 AS n')).rows.single['n'], 2);
+    // its handle still works, also for an isolate that did not use it yet
+    PgNativePool old = PgNativePool.fromHandle(pool.handle);
+    expect((await old.query('SELECT 4 AS n')).rows.single['n'], 4);
     PgNativePool again = openPool(app, 1);
     expect((await again.query('SELECT 3 AS n')).rows.single['n'], 3);
     again.close();
@@ -298,6 +303,157 @@ void main() {
     pool.close();
   });
 
+  test('statements move with a connection, also after a DDL', () async {
+    String app = 'dpg_move_$pid';
+    PgNativePool pool = openPool(app, 1);
+    ReceivePort fromChild = ReceivePort();
+    StreamIterator<Object?> msgs = StreamIterator<Object?>(fromChild);
+    await Isolate.spawn(_runner, <Object>[pool.handle, fromChild.sendPort]);
+    expect(await msgs.moveNext(), isTrue);
+    SendPort toChild = msgs.current as SendPort;
+    Future<List<Object?>> there(String sql, [List<Object?>? values]) async {
+      toChild.send(<Object?>[sql, values]);
+      await msgs.moveNext();
+      return msgs.current as List<Object?>;
+    }
+
+    Future<List<Object?>> here(String sql, [List<Object?>? values]) async =>
+        (await pool.query(
+          sql,
+          parameters: values,
+        )).rows.expand((Map<String, dynamic> row) => row.values).toList();
+
+    await pool.query('DROP TABLE IF EXISTS pgn_move');
+    await pool.query('CREATE TABLE pgn_move (id int, v int)');
+    const String backend = 'SELECT pg_backend_pid() AS p';
+    const String insert = r'INSERT INTO pgn_move VALUES ($1, $2)';
+    const String select = r'SELECT id, v FROM pgn_move WHERE id = $1';
+    const String names = 'SELECT count(*) AS n FROM pg_prepared_statements';
+    Object? connection = (await here(backend)).single;
+    await here(insert, <Object?>[1, '7']);
+    expect(await here(select, <Object?>[1]), <Object?>[1, 7]);
+    int prepared = (await here(names)).single as int;
+    // the same connection, and it prepares none of them again
+    expect((await there(backend)).single, connection);
+    await there(insert, <Object?>[2, '8']);
+    expect(await there(select, <Object?>[2]), <Object?>[2, 8]);
+    expect((await there(names)).single, prepared);
+    // The DDL in this isolate: the old statement would store '7'.
+    await here('ALTER TABLE pgn_move ALTER v TYPE text');
+    await there(insert, <Object?>[3, '007']);
+    expect(await there(select, <Object?>[3]), <Object?>[3, '007']);
+    expect(await here(select, <Object?>[3]), <Object?>[3, '007']);
+    // and one in the other isolate
+    await there('ALTER TABLE pgn_move ADD w int DEFAULT 5');
+    expect(await here('SELECT * FROM pgn_move WHERE id = 3'), <Object?>[
+      3,
+      '007',
+      5,
+    ]);
+    expect((await here(backend)).single, connection);
+    await here('DROP TABLE pgn_move');
+    toChild.send(null);
+    await msgs.cancel();
+    pool.close();
+    await settle(app, 0);
+  });
+
+  test('a parked connection goes out again only while it is fine', () async {
+    // this test is a link itself, and the server too
+    ServerSocket server = await ServerSocket.bind('127.0.0.1', 0);
+    StreamIterator<Socket> clients = StreamIterator<Socket>(server);
+    ReceivePort port = ReceivePort();
+    StreamIterator<Object?> answers = StreamIterator<Object?>(port);
+    int keeper = KeeperPort.find('DOX_PGTEST_PARK');
+    int me = port.sendPort.nativePort;
+    PoolSettings settings(int idle) => PoolSettings(
+      LoginConfig(
+        host: '127.0.0.1',
+        port: server.port,
+        user: 'u',
+        password: '',
+        database: 'd',
+        options: '',
+      ),
+      max: 1,
+      timeout: 1000000,
+      maxAge: 0,
+      idle: idle,
+      sslMode: 'disable',
+      rootCert: '',
+    );
+    Future<List<Object?>> next(int kind) async {
+      while (await answers.moveNext().timeout(const Duration(seconds: 5))) {
+        List<Object?> message = answers.current as List<Object?>;
+        if (message[0] == kind) return message;
+      }
+      throw StateError('no message');
+    }
+
+    KeeperPort.post(keeper, <Object>[Say.hello, me, 5, port.sendPort]);
+    SendPort to = (await next(Say.welcome))[1] as SendPort;
+    to.send(<Object>[Say.ready, me]);
+    to.send(<Object>[Say.open, me, 1, settings(0).key]);
+    int pool = (await next(Say.pool))[2] as int;
+    void want() => to.send(<Object>[Say.want, me, pool, 0, 1, false]);
+    void give(Object? slot) => to.send(<Object?>[
+      Say.give,
+      me,
+      slot,
+      Timeline.now,
+      TransferableTypedData.fromList(<Uint8List>[
+        Uint8List.fromList(<int>[1, 2, 3]),
+      ]),
+    ]);
+
+    want();
+    List<Object?> grant = await next(Say.grant);
+    await clients.moveNext();
+    Socket client = clients.current;
+    give(grant[2]);
+    want();
+    List<Object?> take = await next(Say.take);
+    expect(take[2], isNot(grant[2]), reason: 'another slot');
+    expect(take[3], grant[3], reason: 'the same socket');
+    expect(
+      (take[7] as TransferableTypedData).materialize().asUint8List(),
+      <int>[1, 2, 3],
+    );
+    // the old slot is no slot any more
+    to.send(<Object?>[Say.lost, me, grant[2], false, false]);
+    // bytes that came while it is parked: another one opens
+    give(take[2]);
+    client.add(<int>[1]);
+    await client.flush();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    want();
+    grant = await next(Say.grant);
+    await clients.moveNext();
+    // the server closed it
+    give(grant[2]);
+    clients.current.destroy();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    want();
+    await next(Say.grant);
+    await clients.moveNext();
+    to.send(<Object>[Say.close, me, 1]);
+    await next(Say.shut);
+
+    // over its idle time: it closes with no message
+    to.send(<Object>[Say.open, me, 2, settings(200000).key]);
+    pool = (await next(Say.pool))[2] as int;
+    want();
+    grant = await next(Say.grant);
+    await clients.moveNext();
+    give(grant[2]);
+    Stopwatch time = Stopwatch()..start();
+    await clients.current.drain<void>().timeout(const Duration(seconds: 3));
+    expect(time.elapsedMilliseconds, greaterThan(100));
+    to.send(<Object>[Say.exit, me]);
+    await answers.cancel();
+    await clients.cancel();
+  });
+
   test('queries send no message to the keeper after the warm-up', () async {
     String app = 'dpg_quiet_$pid';
     Future<void> run(PgNativePool pool, int queries, int width) async {
@@ -335,4 +491,22 @@ Future<void> _busyTx(List<Object> args) async {
   await PgNativePool.fromHandle(args[0] as int).begin();
   (args[1] as SendPort).send('in tx');
   await ReceivePort().first; // never comes
+}
+
+/// Runs the queries that it is told, `[sql, values]`, and sends the values of
+/// all rows.
+Future<void> _runner(List<Object> args) async {
+  PgNativePool pool = PgNativePool.fromHandle(args[0] as int);
+  SendPort out = args[1] as SendPort;
+  ReceivePort inbox = ReceivePort();
+  out.send(inbox.sendPort);
+  await for (Object? message in inbox) {
+    if (message == null) return inbox.close();
+    List<Object?> told = message as List<Object?>;
+    PgNativeResult r = await pool.query(
+      told[0]! as String,
+      parameters: told[1],
+    );
+    out.send(<Object?>[for (Map<String, dynamic> row in r.rows) ...row.values]);
+  }
 }

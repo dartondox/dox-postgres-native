@@ -47,9 +47,25 @@ final class _Pool {
   /// the requests that no connection can take now
   final Queue<_Request> queue = Queue<_Request>();
 
-  /// The slots that the keeper still owes. With [full], it has none now.
+  /// The slots that the keeper still owes, and see [Seat.stuck].
   int asked = 0;
+  bool _stuck = false;
+
+  /// The keeper had no slot for the last request. Now it gives each one that
+  /// gets free, so nobody asks for more, see [_calm].
   bool full = false;
+
+  /// The limits of the keeper, see [Seat]: only the first [keep] connections
+  /// take new requests.
+  int keep = Seat.noLimit;
+  bool spare = false;
+
+  /// [release] has something to do when a connection is free.
+  bool tight = false;
+
+  /// A connection that was not used for this long is spare, in microseconds. A
+  /// pool that was idle for this long is [_calm].
+  static const int _spareTime = 50000;
 
   /// in the list of pools that ask at the end of the batch
   bool asking = false;
@@ -57,8 +73,14 @@ final class _Pool {
   /// The closed handles that the keeper does not know of yet, see [leave].
   List<int> _leaving = <int>[];
 
-  /// Counts the schema changes, see [_Conn._keyOf].
-  int schema = 0;
+  /// Another value after each schema change, for all isolates: see
+  /// [_Conn._keyOf]. Set when the keeper knows the pool, so before the first
+  /// connection.
+  Pointer<Int64> schema = nullptr;
+
+  /// Two isolates can do this at the same time. The word only needs a value that
+  /// it never had.
+  void schemaChanged() => schema.value = _Engine.instance.newId();
 
   void use(PoolSettings settings, _Ssl? ssl) {
     this.settings = settings;
@@ -74,12 +96,13 @@ final class _Pool {
   /// the only place that picks one. [alone]: a transaction starts, or the
   /// request is a [_Solo] one: it can not share a connection.
   ///
-  /// An idle one, else a new one while the keeper has slots (the request
-  /// waits for it), else the one with the fewest requests.
+  /// An idle one of the first [keep], else a new one while the keeper has slots
+  /// (the request waits for it), else the one with the fewest requests.
   _Conn? pick(bool alone) {
     _Conn? best;
     int least = 0;
-    for (int i = 0; i < conns.length; i++) {
+    int end = min(keep, conns.length);
+    for (int i = 0; i < end; i++) {
       _Conn conn = conns[i];
       if (conn.tx != 0 || conn.alone) continue;
       int load = conn.load;
@@ -89,7 +112,7 @@ final class _Pool {
         least = load;
       }
     }
-    return alone || !full && conns.length < max ? null : best;
+    return alone || !full && conns.length < min(keep, max) ? null : best;
   }
 
   /// After a change of the connections, the slots or the queue: the requests
@@ -107,12 +130,10 @@ final class _Pool {
     while (queue.isNotEmpty) {
       _Request first = queue.first;
       _Conn? conn = pick(first.kind == _Request.isBegin || first is _Solo);
-      if (conn == null) {
-        _Engine.instance.ask(this);
-        break;
-      }
+      if (conn == null) break;
       give(conn);
     }
+    _Engine.instance.ask(this);
     if (_leaving.isNotEmpty) leave();
   }
 
@@ -125,13 +146,100 @@ final class _Pool {
     conn.add(request);
   }
 
-  /// A request waits, or every connection has work.
-  bool get wantsMore {
-    if (queue.isNotEmpty) return true;
-    for (_Conn conn in conns) {
-      if (conn.load == 0 && conn.tx == 0) return false;
+  // [max] is the limit here
+  static int _max(int a, int b) => a > b ? a : b;
+
+  /// Tells the keeper what the queue wants, when that is not what it asked for.
+  void askNow() {
+    if (closed) return;
+    int wanted = queue.isEmpty ? 0 : min(queue.length, max - conns.length);
+    bool stuck = wanted > 0;
+    int end = min(keep, conns.length);
+    for (int i = 0; i < end && stuck; i++) {
+      stuck = conns[i].tx != 0 || conns[i].alone;
     }
-    return conns.isNotEmpty;
+    if (wanted == 0) {
+      // the others would give a connection for nothing
+      if (asked == 0) return;
+    } else {
+      // Fewer than before are no news: the next slots find something to do.
+      if (wanted <= asked && stuck == _stuck) return;
+      wanted = _max(wanted, asked);
+    }
+    asked = wanted;
+    _stuck = stuck;
+    _Engine.instance.link.send(Say.want, <Object>[
+      id,
+      conns.length,
+      wanted,
+      stuck,
+    ]);
+  }
+
+  /// New limits of the keeper.
+  void limit(int keep, bool spare) {
+    this.keep = keep;
+    this.spare = spare;
+    settle();
+    release();
+  }
+
+  /// The keeper has no slot, see [full].
+  void filled() {
+    full = true;
+    settle();
+    release();
+  }
+
+  /// A slot came, or did not work.
+  void got({required bool works}) {
+    if (asked > 0) asked--;
+    // the keeper does the same
+    if (!works) full = false;
+  }
+
+  /// Gives the free connections that others need more: the last ones first, as
+  /// the first ones take the new requests.
+  void release() {
+    tight = full || spare || keep < Seat.noLimit;
+    if (closed || !tight) return;
+    int now = _Engine.instance.now;
+    int last = 0;
+    bool busy = queue.isNotEmpty;
+    for (int i = conns.length - 1; i >= 0; i--) {
+      _Conn conn = conns[i];
+      if (conn.load > 0) busy = true;
+      last = _max(last, conn._last);
+      if (!conn.isFree) continue;
+      int unused = conn._last + _spareTime;
+      if (conns.length > keep || spare && now >= unused) {
+        conn.give();
+      } else if (spare) {
+        _Engine.instance.dueAt(unused);
+      }
+    }
+    if (!full || busy) return;
+    if (now < last + _spareTime) {
+      _Engine.instance.dueAt(last + _spareTime);
+    } else {
+      calm();
+    }
+  }
+
+  /// It has little to do: the slots that get free are for others.
+  void calm() {
+    if (!full) return;
+    full = false;
+    _Engine.instance.link.send(Say.calm, <Object>[id]);
+  }
+
+  /// One more connection would have nothing to do.
+  bool get isCalm {
+    if (queue.isNotEmpty) return false;
+    for (_Conn conn in conns) {
+      if (conn.load > 1) return false;
+    }
+    return true;
   }
 
   /// Tells the keeper of the closes. A request that came before a close still
@@ -211,7 +319,8 @@ final class _Engine {
   final int tag = 1 + Random.secure().nextInt(0x3fffffff);
   int _lastId = 0;
 
-  int _newId() => tag << 32 | (_lastId = (_lastId + 1) & 0xffffffff);
+  /// A number that no isolate used before.
+  int newId() => tag << 32 | (_lastId = (_lastId + 1) & 0xffffffff);
 
   bool owns(int id) => id >> 32 == tag;
 
@@ -235,7 +344,7 @@ final class _Engine {
     String key = settings.key;
     _Pool? pool = _byKey[key];
     if (pool == null) {
-      pool = _Pool(_newId())..use(settings, _Ssl.of(settings));
+      pool = _Pool(newId())..use(settings, _Ssl.of(settings));
       link.start();
       _byKey[key] = _pools[pool.handle] = pool;
       link.asked[pool.handle] = pool;
@@ -257,10 +366,12 @@ final class _Engine {
   }
 
   /// The keeper knows [pool] by the number [id] now.
-  void known(int handle, _Pool pool, int id) {
+  void known(int handle, _Pool pool, int id, int schema) {
     _Pool? old = link.pools[id];
     if (old == null) {
-      pool.id = id;
+      pool
+        ..id = id
+        ..schema = Pointer<Int64>.fromAddress(schema);
       link.pools[id] = old = pool;
     } else if (!identical(old, pool)) {
       pool.merge(old);
@@ -284,10 +395,10 @@ final class _Engine {
   /// the pools that ask for slots at the end of this batch
   final List<_Pool> _asking = <_Pool>[];
 
-  /// The first request of [pool] waits, and it can have more connections.
+  /// What [pool] wants of the keeper can be another thing now.
   void ask(_Pool pool) {
+    if (pool.queue.isEmpty && pool.asked == 0) return;
     if (pool.asking || pool.id == 0) return;
-    if (pool.conns.length + pool.asked >= pool.max) return;
     pool.asking = true;
     _asking.add(pool);
     _flushLater();
@@ -374,7 +485,7 @@ final class _Engine {
 
   /// [conn] is for the transaction of [begin] now.
   void start(_Conn conn, _Request begin) {
-    int id = _newId();
+    int id = newId();
     begin.tx = conn.tx = id;
     _txs[id] = conn;
   }
@@ -442,12 +553,9 @@ final class _Engine {
     }
     _dirty.clear();
     for (_Pool pool in _asking) {
-      pool.asking = false;
-      int count =
-          min(pool.queue.length, pool.max - pool.conns.length) - pool.asked;
-      if (count <= 0 || pool.closed) continue;
-      pool.asked += count;
-      link.send(Say.want, <Object>[pool.id, count]);
+      pool
+        ..asking = false
+        ..askNow();
     }
     _asking.clear();
   }
@@ -547,6 +655,7 @@ final class _Engine {
         pool.queue.removeFirst().fail(pool.timedOut());
         if (pool.queue.isEmpty) pool.settle();
       }
+      if (pool.tight) pool.release();
     }
     if (next != _never) dueAt(next);
   }

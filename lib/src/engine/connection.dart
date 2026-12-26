@@ -2,10 +2,12 @@ part of '../pool.dart';
 
 /// A prepared statement of one connection.
 final class _Stmt {
-  _Stmt(this.key, this.sql, this.binary, this.name);
+  _Stmt(this.key, this.sql, this.binary, this.name, [this._head]);
 
   final int key;
-  final ParsedSql sql;
+
+  /// in UTF-8, as the server got it
+  Uint8List sql;
 
   /// see [_Request.binary]
   final Uint8List? binary;
@@ -13,15 +15,35 @@ final class _Stmt {
   /// with the zero byte at its end
   final Uint8List name;
 
+  /// The RowDescription of a statement that another isolate prepared, until
+  /// its first use here.
+  Uint8List? _head;
+  _Columns? _columns;
+
   /// from its Describe
-  _Columns? columns;
+  _Columns? get columns {
+    Uint8List? head = _head;
+    if (head != null) {
+      _head = null;
+      _columns = _Columns.of(sql, head, 0, head.length);
+    }
+    return _columns;
+  }
+
+  set columns(_Columns? columns) => _columns = columns;
 
   /// the tick of its last use
   int used = 0;
 
-  bool isFor(_Request request) =>
-      (identical(sql, request.sql) || _same(sql.sql, request.sql.sql)) &&
-      _same(binary, request.binary);
+  bool isFor(_Request request) {
+    Uint8List other = request.sql.sql;
+    if (!identical(sql, other)) {
+      if (!_same(sql, other)) return false;
+      // the next check needs no bytes
+      sql = other;
+    }
+    return _same(binary, request.binary);
+  }
 
   static bool _same(Uint8List? a, Uint8List? b) {
     if (identical(a, b)) return true;
@@ -54,12 +76,14 @@ final class _Broken implements Exception {
 /// A [_Solo] request is never pipelined with another one: it waits until the
 /// ones before it are done, and the ones after it wait for its end.
 final class _Conn extends _ParamWriter {
-  _Conn(this.pool, this.slot)
-    : _login = Login(pool.config),
-      _born = Timeline.now {
+  /// A new one, see [dial].
+  _Conn(this.pool, this.slot) : _born = Timeline.now {
     _until = _born + _connectTime;
     _Engine.instance.dueAt(_until);
   }
+
+  /// One that another isolate had, see [take].
+  _Conn.taken(this.pool, this.slot, this._born, this._last);
 
   // The steps, in their order. [asking]: the server says if it has TLS.
   static const int dialing = 0;
@@ -82,7 +106,7 @@ final class _Conn extends _ParamWriter {
   static const int _cancelAgain = 50000;
 
   final _Pool pool;
-  final Login _login;
+  late final Login _login = Login(pool.config);
   int state = dialing;
 
   /// Its number at the keeper, 0 when the keeper took it back. The keeper owns
@@ -90,7 +114,7 @@ final class _Conn extends _ParamWriter {
   int slot;
 
   /// connect and login must be done by then
-  late final int _until;
+  int _until = 0;
 
   /// -1: none now
   int _fd = -1;
@@ -117,8 +141,7 @@ final class _Conn extends _ParamWriter {
   /// the id of the transaction that owns this connection, or 0
   int tx = 0;
 
-  /// The time of the last answer. Only in a transaction and with an idle
-  /// timeout.
+  /// the time of the last answer
   int _last = 0;
 
   final int _born;
@@ -181,6 +204,83 @@ final class _Conn extends _ParamWriter {
     engine.conns[fd] = this;
     engine.poller.set(fd, c.epollOut, add: true, use: use);
     engine.watch();
+  }
+
+  /// It is ready: another isolate used the socket [fd] and gave it to the pool.
+  void take(int fd, Object address, Uint8List state) {
+    _Engine engine = _Engine.instance;
+    _fd = fd;
+    _address = address;
+    use = engine.poller.newUse();
+    engine.conns[fd] = this;
+    _restore(_StateReader(state));
+    this.state = ready;
+    _update();
+    if (pool.maxAge != 0) engine.dueAt(_born + pool.maxAge);
+    engine.poller.set(fd, c.epollIn, add: true, use: use);
+    engine.watch();
+  }
+
+  void _restore(_StateReader from) {
+    _key = from.bytes();
+    _names = from.number();
+    _uses = from.number();
+    for (int i = from.number(); i > 0; i--) {
+      _closing.add(_Stmt(0, _unnamed, null, from.some()));
+    }
+    while (!from.isDone) {
+      _Stmt stmt = _Stmt(
+        from.number(),
+        from.some(),
+        from.bytes(),
+        from.some(),
+        from.some(),
+      )..used = from.number();
+      _stmts[stmt.key] = stmt;
+    }
+  }
+
+  TransferableTypedData _save() {
+    _StateWriter to = _StateWriter()
+      ..bytes(_key)
+      ..number(_names)
+      ..number(_uses)
+      ..number(_closing.length);
+    for (_Stmt stmt in _closing) {
+      to.bytes(stmt.name);
+    }
+    for (_Stmt stmt in _stmts.values) {
+      to
+        ..number(stmt.key)
+        ..bytes(stmt.sql)
+        ..bytes(stmt.binary)
+        ..bytes(stmt.name)
+        ..bytes(stmt._head ?? stmt.columns!.head)
+        ..number(stmt.used);
+    }
+    return to.take();
+  }
+
+  /// Nothing uses it, and nothing is on the way: another isolate can have it.
+  bool get isFree =>
+      state == ready &&
+      load == 0 &&
+      tx == 0 &&
+      !_cancelling &&
+      _len == 0 &&
+      _heldLen == 0;
+
+  /// The pool gets this free connection for another isolate.
+  void give() {
+    // ponytail: a TLS object belongs to its isolate, so the next one opens a new
+    // connection in this place. dox_io has no way yet to lend the object.
+    if (_old || _tls != null) return close();
+    TransferableTypedData moved = _save();
+    int slot = this.slot;
+    // no [Say.lost] for it
+    this.slot = 0;
+    close();
+    _Engine.instance.link.give(slot, _last, moved);
   }
 
   /// Gives the socket back for one to the next address, or with [same] to the
@@ -359,6 +459,7 @@ final class _Conn extends _ParamWriter {
   void _freed() {
     if (pool.retires && load == 0 && tx == 0) _rest();
     pool.settle();
+    if (pool.tight) pool.release();
   }
 
   /// It is free, and the pool has a limit for its time.
@@ -488,7 +589,7 @@ final class _Conn extends _ParamWriter {
   /// that was an int and is a text now would be stored as '7'. The old
   /// statements stay until they are used longest ago.
   int _keyOf(_Request request) {
-    int key = request.sql.hash ^ (pool.schema * 0x9e3779b97f4a7c15);
+    int key = request.sql.hash ^ (pool.schema.value * 0x9e3779b97f4a7c15);
     Uint8List? binary = request.binary;
     return binary == null ? key : key ^ ParsedSql.hashOf(binary);
   }
@@ -506,7 +607,7 @@ final class _Conn extends _ParamWriter {
         if (named) evicted = stmt ?? _oldest();
         stmt = _Stmt(
           key,
-          request.sql,
+          request.sql.sql,
           request.binary,
           named ? ascii.encode('s${++_names}\x00') : _unnamed,
         );
@@ -586,7 +687,7 @@ final class _Conn extends _ParamWriter {
   void _parse(_Stmt stmt) {
     int at = _begins(0x50); // P
     _bytes(stmt.name);
-    _bytes(stmt.sql.sql);
+    _bytes(stmt.sql);
     // Only bytea has a type. The server picks the others from the SQL.
     Uint8List? binary = stmt.binary;
     int count = binary == null ? 0 : binary.length;
@@ -777,6 +878,7 @@ final class _Conn extends _ParamWriter {
     }
     if (pool.retires && load == 0 && tx == 0) _rest();
     if (pool.queue.isNotEmpty || pool.closed) pool.settle();
+    if (pool.tight && load == 0 && tx == 0) pool.release();
     return state != closed;
   }
 
@@ -846,7 +948,7 @@ final class _Conn extends _ParamWriter {
         case 0x44: // D
           if (request.error == null) _row(request, b, d, at, next);
         case 0x43: // C
-          if (_isDdl(b, at, next)) pool.schema++;
+          if (_isDdl(b, at, next)) pool.schemaChanged();
           if (request is _Solo) _lastRows(request);
         case 0x49: // I, an empty query
           if (request is _Solo) _lastRows(request);
@@ -864,9 +966,9 @@ final class _Conn extends _ParamWriter {
           _finish(request, at < next && b[at] == 0x49); // I
           if (holds && _head == null) proceed();
         case 0x54: // T
-          _describe(request, b, d, at, next);
+          _setColumns(request, _Columns.of(request.sql.sql, b, at, next));
         case 0x6e: // n, no columns
-          _setColumns(request, _noColumns);
+          _setColumns(request, _Columns.none);
         case 0x45: // E
           _onError(request, _serverError(b, at, next));
         default:
@@ -882,7 +984,7 @@ final class _Conn extends _ParamWriter {
 
   /// [idle]: the server is in no transaction.
   void _finish(_Request request, bool idle) {
-    if (tx != 0 || pool.idle != 0) _last = _Engine.instance.now;
+    _last = _Engine.instance.now;
     Object? error = request.error;
     bool again = request.again;
     if (request is _Solo) {
@@ -966,51 +1068,11 @@ final class _Conn extends _ParamWriter {
 
   // ---- rows ----
 
-  /// The columns of the last result of each sql. The same query gives the
-  /// same columns on each connection, so all rows of it share the names and
-  /// the column index. It goes away with its sql.
-  static final Expando<_Columns> _known = Expando<_Columns>();
-
-  static final _Columns _noColumns = _Columns(
-    Uint8List(2),
-    const <String>[],
-    const <int>[],
-  );
-
   void _setColumns(_Request request, _Columns columns) {
     // rows came before their columns
     if (request.rows != null || request.maps != null) _Broken.badMessage();
     request.columns = columns;
     if (request.parsing) request.stmt?.columns = columns;
-  }
-
-  /// A RowDescription: count u16, then per column its name, a zero byte,
-  /// table u32, column u16, type u32, size u16, modifier u32, format u16.
-  void _describe(_Request request, Uint8List b, ByteData d, int at, int end) {
-    _Columns? known = _known[request.sql.sql];
-    // the bytes are checked: the columns change after eg. ALTER TABLE
-    if (known != null &&
-        _Stmt._same(known.head, Uint8List.sublistView(b, at, end))) {
-      return _setColumns(request, known);
-    }
-    if (end - at < 2) _Broken.badMessage();
-    int count = d.getUint16(at);
-    List<String> names = <String>[];
-    List<int> oids = <int>[];
-    int p = at + 2;
-    for (int i = 0; i < count; i++) {
-      int zero = p < end ? b.indexOf(0, p) : -1;
-      if (zero < 0 || end - zero < 19) _Broken.badMessage();
-      names.add(const Utf8Decoder(allowMalformed: true).convert(b, p, zero));
-      oids.add(d.getUint32(zero + 7));
-      p = zero + 19;
-    }
-    known = _known[request.sql.sql] = _Columns(
-      b.sublist(at, end),
-      List<String>.unmodifiable(names), // shared by results
-      List<int>.of(oids, growable: false),
-    );
-    _setColumns(request, known);
   }
 
   /// A DataRow: count u16, then per value i32 length (-1: null) and bytes.
@@ -1148,6 +1210,7 @@ final class _Conn extends _ParamWriter {
   }
 
   void close() {
+    bool young = state < ready;
     state = closed;
     _leaveSocket();
     pool.conns.remove(this);
@@ -1157,7 +1220,9 @@ final class _Conn extends _ParamWriter {
     _solo = null;
     _held = _own = null;
     load = 0;
-    if (slot != 0) _Engine.instance.link.lost(this, _stale);
+    if (slot != 0) {
+      _Engine.instance.link.lost(this, stale: _stale, young: young);
+    }
   }
 
   /// Nothing here uses the socket after this. Only then the keeper gets it

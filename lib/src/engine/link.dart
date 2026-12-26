@@ -65,40 +65,68 @@ final class _Link {
     asked[pool.handle] = pool;
   }
 
-  /// [conn] is gone, see [_Conn._leaveSocket].
-  void lost(_Conn conn, bool stale) {
+  /// [conn] is gone, see [_Conn._leaveSocket]. [stale]: the host can have
+  /// another address. [young]: it was never ready.
+  void lost(_Conn conn, {required bool stale, required bool young}) {
     _slots.remove(conn.slot);
-    send(Say.lost, <Object>[conn.slot, stale]);
+    // the keeper does the same, see [Say.full]
+    if (young) conn.pool.full = false;
+    send(Say.lost, <Object>[conn.slot, stale, young]);
+  }
+
+  /// The connection of [slot] is for others now. See [_Conn.give].
+  void give(int slot, int last, TransferableTypedData state) {
+    _slots.remove(slot);
+    send(Say.give, <Object>[slot, last, state]);
   }
 
   // ---- from the keeper ----
 
   void _onMessage(Object? message) {
+    _engine.now = Timeline.now;
     switch (message) {
       case [Say.welcome, SendPort keeper]:
         _welcome(keeper);
       case [Say.refused]:
         _refused();
-      case [Say.pool, int handle, int id, String key]:
+      case [Say.pool, int handle, int id, String key, int schema]
+          when schema != 0:
         _Pool? pool = asked.remove(handle);
-        if (pool != null) _answer(handle, pool, id, key);
+        if (pool != null) _answer(handle, pool, id, key, schema);
       case [Say.gone, int handle]:
         _Pool? pool = asked.remove(handle);
         if (pool != null) _engine.drop(pool);
       case [Say.grant, int id, int slot, int fd, Object address]:
-        _granted(pools[id], slot, fd, address);
+        _Conn? conn = _granted(pools[id], slot);
+        conn?.dial(fd, address);
+        _use(conn);
+      case [
+        Say.take,
+        int id,
+        int slot,
+        int fd,
+        Object address,
+        int born,
+        int last,
+        TransferableTypedData state,
+      ]:
+        _Conn? conn = _granted(pools[id], slot, born, last);
+        try {
+          conn?.take(fd, address, state.materialize().asUint8List());
+        } on Object {
+          // never from this package, and then a new one is better
+          return conn?.close();
+        }
+        _use(conn);
       case [Say.dial, int slot, int fd, Object address]:
         // null: it is lost already, and the keeper gets that message next
         _slots[slot]?.dial(fd, address);
       case [Say.failed, int id, int slot, String why]:
         _failed(pools[id], _slots.remove(slot), why);
       case [Say.full, int id]:
-        _Pool? pool = pools[id];
-        // it can have got the slots since
-        if (pool == null || pool.asked == 0) return;
-        pool
-          ..full = true
-          ..settle();
+        pools[id]?.filled();
+      case [Say.share, int id, int keep, bool spare] when keep >= 0:
+        pools[id]?.limit(keep, spare);
       case [Say.shut, int id]:
         _Pool? pool = pools.remove(id);
         if (pool != null) _engine.drop(pool);
@@ -130,7 +158,7 @@ final class _Link {
     }
   }
 
-  void _answer(int handle, _Pool pool, int id, String key) {
+  void _answer(int handle, _Pool pool, int id, String key, int schema) {
     // the pool of another isolate, with no settings yet
     if (pool.settings == null && !pools.containsKey(id)) {
       try {
@@ -147,24 +175,45 @@ final class _Link {
         _engine.dueAt(request.at + pool.timeout);
       }
     }
-    _engine.known(handle, pool, id);
+    _engine.known(handle, pool, id, schema);
   }
 
-  void _granted(_Pool? pool, int slot, int fd, Object address) {
-    // not after a [Say.shut], but a socket must never be lost
-    if (pool == null) return send(Say.lost, <Object>[slot, false]);
-    bool late = pool.full;
-    if (pool.asked > 0) pool.asked--;
-    if (pool.asked == 0) pool.full = false;
-    // nobody waits for it any more, and another isolate can
-    if (late && !pool.wantsMore) {
-      return send(Say.lost, <Object>[slot, false]);
+  /// The connection for a slot of the keeper. A taken one has [born].
+  _Conn? _granted(_Pool? pool, int slot, [int? born, int last = 0]) {
+    if (pool == null) {
+      // not after a [Say.shut], but a socket must never be lost
+      send(Say.lost, <Object>[slot, false, false]);
+      return null;
     }
-    _Conn conn = _slots[slot] = _Conn(pool, slot);
+    pool.got(works: true);
+    _Conn conn = _slots[slot] = born == null
+        ? _Conn(pool, slot)
+        : _Conn.taken(pool, slot, born, last);
     pool.conns.add(conn);
-    conn.dial(fd, address);
+    return conn;
+  }
+
+  /// At most this many requests share one turn on a connection, see [_use].
+  static const int _turn = 16;
+
+  void _use(_Conn? conn) {
+    if (conn == null) return;
+    _Pool pool = conn.pool;
+    if (pool.isCalm) pool.calm();
+    // Also over the limits: the slot is for this request.
     if (pool.queue.isNotEmpty) pool.give(conn);
+    if (pool.keep == 0) {
+      // More isolates than connections: it must give this one back soon. Each
+      // turn costs messages, so some plain queries go together.
+      for (int i = 1; i < _turn && pool.queue.isNotEmpty; i++) {
+        _Request next = pool.queue.first;
+        if (conn.tx != 0 || conn.alone) break;
+        if (next.kind == _Request.isBegin || next is _Solo) break;
+        pool.give(conn);
+      }
+    }
     pool.settle();
+    if (pool.tight) pool.release();
   }
 
   /// No address of the host works. [conn]: null when it had none.
@@ -172,11 +221,11 @@ final class _Link {
     if (conn != null) {
       // the keeper took its slot
       conn.slot = 0;
+      conn.pool.full = false;
       return conn.lost(conn.pool.config.error(why));
     }
     if (pool == null) return;
-    if (pool.asked > 0) pool.asked--;
-    if (pool.asked == 0) pool.full = false;
+    pool.got(works: false);
     if (pool.queue.isNotEmpty) {
       pool.queue.removeFirst().fail(pool.config.error(why));
     }

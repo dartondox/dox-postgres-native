@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:developer' show Timeline;
-import 'dart:ffi' show NativePort;
+import 'dart:ffi' show Int64, Int64Pointer, NativePort, Pointer, nullptr;
 import 'dart:io'
     show
         File,
@@ -22,6 +22,7 @@ import 'package:dox_io/tls.dart';
 import 'package:dox_io/waker.dart';
 import 'package:dox_postgres_native/src/engine/keeper.dart';
 import 'package:dox_postgres_native/src/engine/login.dart';
+import 'package:dox_postgres_native/src/engine/share.dart';
 import 'package:dox_postgres_native/src/exceptions.dart';
 import 'package:dox_postgres_native/src/sql.dart';
 
@@ -30,6 +31,7 @@ part 'engine/engine.dart';
 part 'engine/link.dart';
 part 'engine/param_writer.dart';
 part 'engine/request.dart';
+part 'engine/state.dart';
 part 'engine/tls.dart';
 
 /// The rows of one query. Values are Dart types: `int`, `double`, `bool`,
@@ -675,6 +677,47 @@ class _Columns {
   _Columns(this.head, this.names, this.oids)
     : index = _indexOf(names),
       _seen = List<String?>.filled(names.length, null);
+
+  /// The columns of the RowDescription in `b[at..end]` for [sql]: count u16,
+  /// then per column its name, a zero byte, table u32, column u16, type u32,
+  /// size u16, modifier u32, format u16.
+  factory _Columns.of(Uint8List sql, Uint8List b, int at, int end) {
+    _Columns? known = _known[sql];
+    // the bytes are checked: the columns change after eg. ALTER TABLE
+    if (known != null &&
+        _Stmt._same(known.head, Uint8List.sublistView(b, at, end))) {
+      return known;
+    }
+    if (end - at < 2) _Broken.badMessage();
+    ByteData d = ByteData.sublistView(b);
+    int count = d.getUint16(at);
+    List<String> names = <String>[];
+    List<int> oids = <int>[];
+    int p = at + 2;
+    for (int i = 0; i < count; i++) {
+      int zero = p < end ? b.indexOf(0, p) : -1;
+      if (zero < 0 || end - zero < 19) _Broken.badMessage();
+      names.add(const Utf8Decoder(allowMalformed: true).convert(b, p, zero));
+      oids.add(d.getUint32(zero + 7));
+      p = zero + 19;
+    }
+    return _known[sql] = _Columns(
+      b.sublist(at, end),
+      List<String>.unmodifiable(names), // shared by results
+      List<int>.of(oids, growable: false),
+    );
+  }
+
+  /// The columns of the last result of each sql. The same query gives the
+  /// same columns on each connection, so all rows of it share the names and
+  /// the column index. It goes away with its sql.
+  static final Expando<_Columns> _known = Expando<_Columns>();
+
+  static final _Columns none = _Columns(
+    Uint8List(2),
+    const <String>[],
+    const <int>[],
+  );
 
   final Uint8List head;
   final List<String> names;

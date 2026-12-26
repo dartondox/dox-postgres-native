@@ -15,11 +15,13 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io' show InternetAddress, InternetAddressType, pid, sleep;
 import 'dart:isolate';
+import 'dart:developer' show Timeline;
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dox_io/libc.dart' as c;
 import 'package:dox_postgres_native/src/engine/login.dart';
+import 'package:dox_postgres_native/src/engine/share.dart';
 import 'package:ffi/ffi.dart';
 
 /// The first item of each message. A change here needs a new number in
@@ -45,14 +47,23 @@ abstract final class Say {
   /// handle: wants to use the pool of another isolate
   static const int join = 6;
 
-  /// pool, how many slots more
+  /// pool, how many connections it has, how many more it wants, is it stuck:
+  /// see `Seat.want`
   static const int want = 7;
 
   /// slot, why: the connect failed. true: the same address again.
   static const int redial = 8;
 
-  /// slot: the connection ended. true: look up the host again.
+  /// slot: the connection ended. true: look up the host again. true: it was
+  /// never ready.
   static const int lost = 9;
+
+  /// slot, time of its last use, state: a free connection goes to the pool.
+  /// The state is only for the next link.
+  static const int give = 10;
+
+  /// pool: it was idle for some time, so it takes no slot that gets free
+  static const int calm = 11;
 
   // ---- to a link ----
 
@@ -62,7 +73,8 @@ abstract final class Say {
   /// another link has its tag
   static const int refused = 21;
 
-  /// handle, pool, settings: the answer to [open] and [join]
+  /// handle, pool, settings, address of the schema word: the answer to [open]
+  /// and [join]
   static const int pool = 22;
 
   /// handle: the answer to [join] for a pool that is closed
@@ -77,11 +89,19 @@ abstract final class Say {
   /// pool, slot, why: no address of the host works. The slot is gone.
   static const int failed = 26;
 
-  /// pool: no slot is free for the rest of a [want], which stays
+  /// pool: No slot is free. From now on the link gets the ones that get free,
+  /// until its [calm] or a [failed].
   static const int full = 27;
 
   /// pool: closed for all
   static const int shut = 28;
+
+  /// pool, slot, socket, address, time of its start, time of its last use,
+  /// state: a connection that another link gave
+  static const int take = 29;
+
+  /// pool, keep, spare: see `Seat`
+  static const int share = 30;
 }
 
 /// All that makes a pool. The same settings share one pool.
@@ -334,51 +354,79 @@ final class _Link {
 
 /// The right to have one connection, and its socket.
 final class _Slot {
-  _Slot(this.id, this.pool, this.link);
+  _Slot(this.id, this.seat);
 
-  /// Never used again, unlike the number of a socket.
-  final int id;
-  final _Pool pool;
-  final _Link link;
+  /// Another one for each link that has it, and never used again, unlike the
+  /// number of a socket.
+  int id;
+
+  /// null: it is parked in the pool
+  _LinkSeat? seat;
+
   List<InternetAddress> addresses = const <InternetAddress>[];
 
   /// the next address
   int at = 0;
   int fd = -1;
   bool gone = false;
+
+  /// When it started, and when a parked one was used last. On the clock of
+  /// [Timeline.now], which is the same in all isolates.
+  final int born = Timeline.now;
+  int last = 0;
+
+  /// of a parked one, see [Say.give]
+  TransferableTypedData? state;
+
+  /// see [Say.grant]
+  Object get address {
+    InternetAddress address = addresses[at - 1];
+    return address.type == InternetAddressType.unix
+        ? address.address
+        : address.rawAddress;
+  }
 }
 
 /// A link at a pool.
-final class _Seat {
-  _Seat(this.link);
+final class _LinkSeat extends Seat {
+  _LinkSeat(this.link, this.pool) : super(ready: link.ready);
 
   final _Link link;
-
-  /// the slots that it still waits for
-  int wanted = 0;
-
-  /// It got a [Say.full] for them.
-  bool told = false;
+  final _Pool pool;
 }
 
 final class _Pool {
-  _Pool(this.id, this.settings);
+  _Pool(this.id, this.settings) : shares = Shares(settings.max);
 
   final int id;
   final PoolSettings settings;
+  final Shares shares;
 
   /// the opens with no close
   int refs = 0;
 
-  /// how many slots are given
+  /// how many slots there are, also the parked ones
   int open = 0;
   bool closed = false;
 
   /// by the id of the link
-  final Map<int, _Seat> seats = <int, _Seat>{};
+  final Map<int, _LinkSeat> seats = <int, _LinkSeat>{};
 
-  /// the seats that want a slot, the next one first
-  final Queue<_Seat> waiting = Queue<_Seat>();
+  /// the free connections that no link has, the last used one last
+  final List<_Slot> parked = <_Slot>[];
+
+  /// for the age and the idle time of the parked ones
+  Timer? timer;
+
+  /// One word that changes with each schema change, so no link uses a statement
+  /// that another one prepared before. All links read it.
+  // ponytail: never freed, as a link can read it after the close. 16 bytes for
+  // each pool that was ever opened.
+  final Pointer<Int64> schema = calloc<Int64>();
+
+  /// Handles whose opens are all closed. They still work while the pool is
+  /// open.
+  final Queue<int> oldHandles = Queue<int>();
 
   /// The lookup of the host. Null before the first one, and after a connect
   /// that failed: the address can be another one now.
@@ -447,18 +495,32 @@ final class Keeper {
       case [Say.join, int id, int handle]:
         _Link? link = _links[id];
         if (link != null) _join(link, handle);
-      case [Say.want, int id, int pool, int count] when count > 0:
-        _Pool? wanted = _pools[pool];
-        _Seat? seat = wanted?.seats[id];
-        if (seat != null) _want(wanted!, seat, count);
+      case [Say.want, int id, int pool, int have, int more, bool stuck]
+          when have >= 0 && more >= 0:
+        _LinkSeat? seat = _pools[pool]?.seats[id];
+        if (seat == null) return;
+        seat.want(have, more, stuck: stuck);
+        _balance(seat.pool);
+      case [Say.calm, int id, int pool]:
+        _LinkSeat? seat = _pools[pool]?.seats[id];
+        if (seat == null) return;
+        seat.greedy = false;
+        _balance(seat.pool);
       case [Say.redial, int id, int slot, String why, bool same]:
         _Slot? known = _links[id]?.slots[slot];
         if (known != null) _redial(known, why, same);
-      case [Say.lost, int id, int slot, bool stale]:
+      case [Say.lost, int id, int slot, bool stale, bool young]:
         _Slot? known = _links[id]?.slots[slot];
         if (known == null) return;
-        if (stale) known.pool.addresses = null;
+        _LinkSeat seat = known.seat!;
+        if (stale) seat.pool.addresses = null;
+        // it would fail again, and again: the next one is for a request
+        if (young) seat.greedy = false;
         _free(known);
+        _balance(seat.pool);
+      case [Say.give, int id, int slot, int last, TransferableTypedData state]:
+        _Slot? known = _links[id]?.slots[slot];
+        if (known != null) _park(known, last, state);
     }
   }
 
@@ -478,23 +540,24 @@ final class Keeper {
   void _ready(_Link link) {
     link.ready = true;
     for (_Pool pool in _pools.values.toList()) {
-      _Seat? seat = pool.seats[link.id];
-      if (seat != null && seat.wanted > 0) {
-        pool.waiting.add(seat);
-        _serve(pool);
-      }
+      _LinkSeat? seat = pool.seats[link.id];
+      if (seat == null) continue;
+      seat.ready = true;
+      _balance(pool);
     }
   }
 
   /// The isolate of [link] ended: nobody uses its sockets any more.
   void _end(_Link link) {
     _links.remove(link.id);
-    for (_Pool pool in _pools.values) {
-      _Seat? seat = pool.seats.remove(link.id);
-      if (seat != null) pool.waiting.remove(seat);
-    }
     for (_Slot slot in link.slots.values.toList()) {
       _free(slot);
+    }
+    for (_Pool pool in _pools.values) {
+      _LinkSeat? seat = pool.seats.remove(link.id);
+      if (seat == null) continue;
+      pool.shares.seats.remove(seat);
+      _balance(pool);
     }
   }
 
@@ -527,67 +590,181 @@ final class Keeper {
   }
 
   void _sit(_Link link, int handle, _Pool pool) {
-    pool.seats[link.id] ??= _Seat(link);
-    link.port.send(<Object>[Say.pool, handle, pool.id, pool.settings.key]);
+    if (!pool.seats.containsKey(link.id)) {
+      pool.shares.seats.add(pool.seats[link.id] = _LinkSeat(link, pool));
+    }
+    link.port.send(<Object>[
+      Say.pool,
+      handle,
+      pool.id,
+      pool.settings.key,
+      pool.schema.address,
+    ]);
   }
+
+  /// How many handles with no open a pool still knows.
+  static const int _maxOldHandles = 1024;
 
   void _close(int handle) {
     _Handle? known = _handles[handle];
-    if (known == null) return;
-    if (--known.refs == 0) _handles.remove(handle);
+    if (known == null || known.refs == 0) return;
     _Pool pool = known.pool;
+    if (--known.refs == 0) {
+      // Another isolate can have it, and use it later. A limit: a program can
+      // open and close the same settings for ever in short isolates.
+      pool.oldHandles.add(handle);
+      if (pool.oldHandles.length > _maxOldHandles) {
+        _handles.remove(pool.oldHandles.removeFirst());
+      }
+    }
     if (--pool.refs > 0) return;
     pool.closed = true;
+    pool.timer?.cancel();
     _pools.remove(pool.id);
     _byKey.remove(pool.settings.key);
-    pool.waiting.clear();
-    for (_Seat seat in pool.seats.values) {
+    pool.oldHandles.forEach(_handles.remove);
+    for (_Slot slot in pool.parked.toList()) {
+      _unpark(pool, slot);
+    }
+    for (_LinkSeat seat in pool.seats.values) {
       seat.link.port.send(<Object>[Say.shut, pool.id]);
     }
     pool.seats.clear();
+    pool.shares.seats.clear();
   }
 
   // ---- slots ----
 
-  void _want(_Pool pool, _Seat seat, int count) {
-    bool waits = seat.wanted > 0;
-    seat.wanted = min(seat.wanted + count, pool.settings.max);
-    if (!seat.link.ready) return;
-    if (!waits) pool.waiting.add(seat);
-    _serve(pool);
-  }
-
-  /// Gives the free slots, one at a time to each link that waits.
-  void _serve(_Pool pool) {
-    Queue<_Seat> waiting = pool.waiting;
-    while (waiting.isNotEmpty && pool.open < pool.settings.max) {
-      _Seat seat = waiting.removeFirst();
-      if (--seat.wanted > 0) {
-        waiting.add(seat);
-      } else {
-        seat.told = false;
-      }
-      _Link link = seat.link;
-      _Slot slot = _Slot(++_lastSlot, pool, link);
-      pool.open++;
-      link.slots[slot.id] = slot;
-      _start(slot);
+  /// After each change of [pool]: gives the free slots, and tells the links
+  /// what changed for them.
+  void _balance(_Pool pool) {
+    if (pool.closed) return;
+    Shares shares = pool.shares;
+    while (pool.parked.isNotEmpty || pool.open < shares.max) {
+      Seat? seat = shares.next();
+      if (seat == null) break;
+      shares.gave(seat);
+      _give(pool, seat as _LinkSeat);
     }
-    for (_Seat seat in waiting) {
-      if (seat.told) continue;
-      seat.told = true;
+    for (_LinkSeat seat in pool.seats.values) {
+      if (!seat.ready || seat.wanted == 0 || seat.greedy) continue;
+      seat.greedy = true;
       seat.link.port.send(<Object>[Say.full, pool.id]);
     }
+    for (Seat seat in shares.limit()) {
+      (seat as _LinkSeat).link.port.send(<Object>[
+        Say.share,
+        pool.id,
+        seat.keep,
+        seat.spare,
+      ]);
+    }
   }
 
-  /// The end of a slot. The socket closes before another link gets the slot.
+  /// A parked connection for [seat], or a new one.
+  void _give(_Pool pool, _LinkSeat seat) {
+    _Link link = seat.link;
+    int id = ++_lastSlot;
+    while (pool.parked.isNotEmpty) {
+      _Slot slot = pool.parked.last;
+      if (_isOver(pool, slot, Timeline.now) || !_isQuiet(slot.fd)) {
+        _unpark(pool, slot);
+        continue;
+      }
+      pool.parked.removeLast();
+      slot
+        ..id = id
+        ..seat = seat;
+      link.slots[id] = slot;
+      link.port.send(<Object>[
+        Say.take,
+        pool.id,
+        id,
+        slot.fd,
+        slot.address,
+        slot.born,
+        slot.last,
+        slot.state!,
+      ]);
+      slot.state = null;
+      return;
+    }
+    pool.open++;
+    _start(link.slots[id] = _Slot(id, seat));
+  }
+
+  /// Nothing came on the socket since its link gave it: it is open, and the
+  /// next link gets no bytes that are not for it.
+  static bool _isQuiet(int fd) => c.peek(fd) < 0 && c.isWait(c.errno());
+
+  static bool _isOver(_Pool pool, _Slot slot, int now) =>
+      now >= _dueOf(pool, slot);
+
+  static const int _never = 0x7fffffffffffffff;
+
+  /// When a parked connection is too old, or free for too long.
+  static int _dueOf(_Pool pool, _Slot slot) {
+    int maxAge = pool.settings.maxAge;
+    int idle = pool.settings.idle;
+    return min(
+      maxAge == 0 ? _never : slot.born + maxAge,
+      idle == 0 ? _never : slot.last + idle,
+    );
+  }
+
+  void _park(_Slot slot, int last, TransferableTypedData state) {
+    _LinkSeat seat = slot.seat!;
+    _Pool pool = seat.pool;
+    if (pool.closed) return _free(slot);
+    seat.link.slots.remove(slot.id);
+    seat.held--;
+    slot
+      ..seat = null
+      ..last = last
+      ..state = state;
+    pool.parked.add(slot);
+    _balance(pool);
+    _retire(pool);
+  }
+
+  /// A parked connection ends.
+  void _unpark(_Pool pool, _Slot slot) {
+    slot.gone = true;
+    _closeSocket(slot);
+    pool.parked.remove(slot);
+    pool.open--;
+  }
+
+  /// Closes the parked connections that are over their time.
+  void _retire(_Pool pool) {
+    pool.timer?.cancel();
+    pool.timer = null;
+    int now = Timeline.now;
+    int next = _never;
+    for (_Slot slot in pool.parked.toList()) {
+      if (_isOver(pool, slot, now)) {
+        _unpark(pool, slot);
+      } else {
+        next = min(next, _dueOf(pool, slot));
+      }
+    }
+    if (next == _never) return;
+    pool.timer = Timer(
+      Duration(microseconds: next - now + 1000),
+      () => _retire(pool),
+    );
+  }
+
+  /// The end of a slot that a link has. Then its place is for others, see
+  /// [_balance].
   void _free(_Slot slot) {
     if (slot.gone) return;
     slot.gone = true;
     _closeSocket(slot);
-    slot.link.slots.remove(slot.id);
-    slot.pool.open--;
-    _serve(slot.pool);
+    _LinkSeat seat = slot.seat!;
+    seat.link.slots.remove(slot.id);
+    seat.held--;
+    seat.pool.open--;
   }
 
   void _closeSocket(_Slot slot) {
@@ -599,7 +776,7 @@ final class Keeper {
   // ---- sockets ----
 
   Future<void> _start(_Slot slot) async {
-    _Pool pool = slot.pool;
+    _Pool pool = slot.seat!.pool;
     String why = 'no address';
     try {
       slot.addresses = await (pool.addresses ??= _lookup(pool.settings.config));
@@ -642,7 +819,8 @@ final class Keeper {
   /// Starts a connect to the next address, and lends the socket to the link,
   /// which waits for the end of the connect. [why]: what the last one said.
   void _dial(_Slot slot, String why, bool first) {
-    _Pool pool = slot.pool;
+    _LinkSeat seat = slot.seat!;
+    _Pool pool = seat.pool;
     int port = pool.settings.config.port;
     while (slot.at < slot.addresses.length) {
       InternetAddress address = slot.addresses[slot.at++];
@@ -667,17 +845,19 @@ final class Keeper {
         _closeSocket(slot);
         continue;
       }
-      Object to = unix ? address.address : address.rawAddress;
-      return slot.link.port.send(
+      return seat.link.port.send(
         first
-            ? <Object>[Say.grant, pool.id, slot.id, fd, to]
-            : <Object>[Say.dial, slot.id, fd, to],
+            ? <Object>[Say.grant, pool.id, slot.id, fd, slot.address]
+            : <Object>[Say.dial, slot.id, fd, slot.address],
       );
     }
     // the name can have another address by now
     pool.addresses = null;
-    slot.link.port.send(<Object>[Say.failed, pool.id, slot.id, why]);
+    // else the next one would fail at once, and so on
+    seat.greedy = false;
+    seat.link.port.send(<Object>[Say.failed, pool.id, slot.id, why]);
     _free(slot);
+    _balance(pool);
   }
 
   /// The `struct sockaddr_un` of [path]. The OS says when it is too long.
