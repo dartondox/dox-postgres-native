@@ -122,9 +122,8 @@ final class _Conn extends _ParamWriter {
   /// see [Poller.newUse]
   int use = 0;
 
-  /// Where the socket goes: the bytes of an IP address, or the path of a Unix
-  /// socket.
-  Object _address = '';
+  /// Where the socket goes: an IP address, or the path of a Unix socket.
+  String _address = '';
 
   /// the host can have another address by now
   bool _stale = false;
@@ -196,7 +195,7 @@ final class _Conn extends _ParamWriter {
   // ---- connect ----
 
   /// The connect of the socket [fd] to [address] is on the way.
-  void dial(int fd, Object address) {
+  void dial(int fd, String address) {
     _Engine engine = _Engine.instance;
     _fd = fd;
     _address = address;
@@ -207,7 +206,7 @@ final class _Conn extends _ParamWriter {
   }
 
   /// It is ready: another isolate used the socket [fd] and gave it to the pool.
-  void take(int fd, Object address, Uint8List state) {
+  void take(int fd, String address, Uint8List state) {
     _Engine engine = _Engine.instance;
     _fd = fd;
     _address = address;
@@ -709,7 +708,7 @@ final class _Conn extends _ParamWriter {
     _Secure? tls = _tls;
     if (tls != null) return _flushTls(tls);
     while (_sent < _len) {
-      int count = c.sendPart(_fd, Uint8List.sublistView(_out, _sent, _len));
+      int count = c.sendPartAt(_fd, _out, _sent, _len - _sent);
       if (count < 0) {
         int error = c.errno();
         if (c.isWait(error)) break;
@@ -804,8 +803,9 @@ final class _Conn extends _ParamWriter {
     // no event says that TLS has more, so it goes on until it has none
     for (int i = 0; i < _maxReads || tls != null && tls.pending; i++) {
       int room = b.length - filled;
-      Uint8List free = filled == 0 ? b : Uint8List.sublistView(b, filled);
-      int count = tls == null ? c.recv(_fd, free, room) : tls.recv(free, room);
+      int count = tls == null
+          ? c.recvAt(_fd, b, filled, room)
+          : tls.recv(filled == 0 ? b : Uint8List.sublistView(b, filled), room);
       if (count < 0) {
         if (count == _Secure.wait) break;
         int error = c.errno();

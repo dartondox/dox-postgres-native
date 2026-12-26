@@ -13,7 +13,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:ffi';
-import 'dart:io' show InternetAddress, InternetAddressType, pid, sleep;
+import 'dart:io' show InternetAddress, InternetAddressType, OSError, pid, sleep;
 import 'dart:isolate';
 import 'dart:developer' show Timeline;
 import 'dart:math';
@@ -400,12 +400,7 @@ final class _Slot {
   TransferableTypedData? state;
 
   /// see [Say.grant]
-  Object get address {
-    InternetAddress address = addresses[at - 1];
-    return address.type == InternetAddressType.unix
-        ? address.address
-        : address.rawAddress;
-  }
+  String get address => addresses[at - 1].address;
 }
 
 /// A link at a pool.
@@ -900,8 +895,7 @@ final class Keeper {
     int port = pool.settings.config.port;
     while (slot.at < slot.addresses.length) {
       InternetAddress address = slot.addresses[slot.at++];
-      bool unix = address.type == InternetAddressType.unix;
-      int fd = unix
+      int fd = address.type == InternetAddressType.unix
           ? c.streamSocket(c.afUnix)
           : c.dialSocket(address.rawAddress);
       if (fd < 0) {
@@ -909,15 +903,16 @@ final class Keeper {
         continue;
       }
       slot.fd = fd;
-      if (unix) {
-        int error = c.connectTo(fd, _unixName(address.address));
-        if (error != 0) {
-          why = c.errorText(error);
-          _closeSocket(slot);
-          continue;
-        }
-      } else if (!c.connect(fd, address.rawAddress, port)) {
-        why = 'can not connect to ${address.address}';
+      int error;
+      try {
+        error = c.connectTo(fd, c.SocketAddress.encode(address, port));
+      } on OSError catch (e) {
+        // the path of a Unix socket is too long
+        error = -1;
+        why = e.message;
+      }
+      if (error != 0) {
+        if (error > 0) why = c.errorText(error);
         _closeSocket(slot);
         continue;
       }
@@ -934,13 +929,5 @@ final class Keeper {
     seat.link.port.send(<Object>[Say.failed, pool.id, slot.id, why]);
     _free(slot);
     _balance(pool);
-  }
-
-  /// The `struct sockaddr_un` of [path]. The OS says when it is too long.
-  static Uint8List _unixName(String path) {
-    Uint8List bytes = utf8.encode(path);
-    Uint8List out = Uint8List(bytes.length + 3)..setAll(2, bytes);
-    c.setFamily(ByteData.sublistView(out), c.afUnix, min(out.length, 255));
-    return out;
   }
 }

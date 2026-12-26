@@ -98,7 +98,7 @@ final class _Link {
       case [Say.gone, int handle]:
         _Pool? pool = asked.remove(handle);
         if (pool != null) _engine.drop(pool);
-      case [Say.grant, int id, int slot, int fd, Object address]:
+      case [Say.grant, int id, int slot, int fd, String address]:
         _Conn? conn = _granted(pools[id], slot);
         conn?.dial(fd, address);
         _use(conn);
@@ -107,7 +107,7 @@ final class _Link {
         int id,
         int slot,
         int fd,
-        Object address,
+        String address,
         int born,
         int last,
         TransferableTypedData state,
@@ -120,7 +120,7 @@ final class _Link {
           return conn?.close();
         }
         _use(conn);
-      case [Say.dial, int slot, int fd, Object address]:
+      case [Say.dial, int slot, int fd, String address]:
         // null: it is lost already, and the keeper gets that message next
         _slots[slot]?.dial(fd, address);
       case [Say.failed, int id, int slot, String why]:

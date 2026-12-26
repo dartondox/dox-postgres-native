@@ -271,7 +271,7 @@ final class _Secure {
   /// Sends the records that wait. False: the socket is full.
   bool send() {
     while (_waits) {
-      int count = c.sendPart(_fd, Uint8List.sublistView(_rest, _restAt));
+      int count = c.sendPartAt(_fd, _rest, _restAt, _rest.length - _restAt);
       if (count < 0) {
         int error = c.errno();
         if (c.isWait(error)) return false;
@@ -322,10 +322,11 @@ abstract final class _CancelRequest {
   /// Done when the server closed the socket: then the query got the cancel.
   /// Also done when it could not be sent. [key]: process id and secret.
   /// [to]: see [_Conn._address].
-  static Future<void> send(Object to, int port, Uint8List key) {
-    InternetAddress address = to is Uint8List
-        ? InternetAddress.fromRawAddress(to)
-        : InternetAddress('$to', type: InternetAddressType.unix);
+  static Future<void> send(String to, int port, Uint8List key) {
+    InternetAddress address = InternetAddress(
+      to,
+      type: to.startsWith('/') ? InternetAddressType.unix : null,
+    );
     // not in the zone of the app
     return Zone.root.run(() => _send(address, port, key));
   }
