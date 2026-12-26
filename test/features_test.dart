@@ -69,6 +69,62 @@ void main() {
     pool.close();
   });
 
+  test('a stream of a dead isolate does not end the transaction', () async {
+    PgNativePool pool = openPool('dpg_feat_dead');
+    int tx = await pool.begin();
+    await pool.query('CREATE TEMP TABLE keep AS SELECT 7 n', transaction: tx);
+    ReceivePort port = ReceivePort();
+    Isolate child = await Isolate.spawn(_streamHere, <Object>[
+      pool.handle,
+      tx,
+      port.sendPort,
+    ]);
+    // the server works on the second chunk
+    expect(await port.first, 10);
+    child.kill(priority: Isolate.immediate);
+    PgNativeResult kept = await pool.query(
+      'SELECT n FROM keep',
+      transaction: tx,
+    );
+    expect(kept.rows.single['n'], 7);
+    await pool.commit(tx);
+    pool.close();
+  });
+
+  test('after a timeout the others keep their statements', () async {
+    PgNativePool pool = openPool(
+      'dpg_feat_keep',
+      requestTimeout: const Duration(milliseconds: 800),
+    );
+    int tx = await pool.begin();
+    Future<Object?> count() async {
+      await pool.query('SELECT 1 AS a', transaction: tx);
+      PgNativeResult all = await pool.query(
+        'SELECT count(*)::int AS n FROM pg_prepared_statements',
+        transaction: tx,
+      );
+      return all.rows.single['n'];
+    }
+
+    Object? before = await count();
+    bool isOver = false;
+    Future<void> slow = expectLater(
+      pool.query('SELECT pg_sleep(5)').whenComplete(() => isOver = true),
+      throwsA(isA<PgException>()),
+    );
+    // the transaction has the same limit
+    while (!isOver) {
+      await count();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    await slow;
+    // the keeper stops it, and waits for the end of its connection
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    expect(await count(), before);
+    await pool.rollback(tx);
+    pool.close();
+  });
+
   group('pool settings', () {
     test('requestTimeout fails a slow query, the pool still works', () async {
       String app = 'dpg_rt_$pid';
@@ -639,6 +695,18 @@ Future<int> _plainRun(int handle) async {
 /// a closure with only [handle], so it can go to another isolate
 Future<int> Function() _plainQueries(int handle) =>
     () => _plainRun(handle);
+
+/// `[handle, transaction, port]`: sends the size of each chunk of a slow stream.
+Future<void> _streamHere(List<Object> args) async {
+  PgNativePool pool = PgNativePool.fromHandle(args[0] as int);
+  await for (PgNativeResult part in pool.stream(
+    'SELECT i, pg_sleep(0.03) FROM generate_series(1, 1000) i',
+    transaction: args[1] as int,
+    chunkSize: 10,
+  )) {
+    (args[2] as SendPort).send(part.rows.length);
+  }
+}
 
 /// Starts a transaction, sends its id, and stays alive until told.
 Future<void> _beginHere(List<Object> args) async {

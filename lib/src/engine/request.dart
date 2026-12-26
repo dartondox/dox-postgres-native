@@ -43,6 +43,27 @@ base class _Request extends PoolRequest {
   @override
   Uint8List get statement => sql.sql;
 
+  @override
+  bool get changesSchema => kind == PoolRequest.isQuery
+      ? !_isPlain(sql.sql)
+      : kind == PoolRequest.isCommit;
+
+  /// Starts with SELECT, INSERT, UPDATE, DELETE, VALUES or WITH, or something
+  /// else that changes no table (eg. SET). False for one that it does not know,
+  /// eg. behind a comment: then the statements are only prepared once more.
+  static bool _isPlain(Uint8List sql) {
+    int at = 0;
+    while (at < sql.length && sql[at] <= 0x20) {
+      at++;
+    }
+    if (at + 1 >= sql.length) return false;
+    return switch (sql[at] | 0x20) {
+      0x73 || 0x69 || 0x75 || 0x76 || 0x77 => true, // s, i, u, v, w
+      0x64 => sql[at + 1] | 0x20 == 0x65, // de: no DROP, no DO
+      _ => false,
+    };
+  }
+
   static final _ParamWriter _scratch = _ParamWriter();
 
   /// Its [tail] has the formats and values of its Bind message.
