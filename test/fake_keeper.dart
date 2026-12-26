@@ -6,13 +6,15 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:dox_io/pool.dart';
 import 'package:dox_postgres_native/dox_postgres_native.dart';
-import 'package:dox_postgres_native/src/engine/keeper.dart';
+import 'package:dox_postgres_native/src/pool.dart' show PgDriver;
 import 'package:ffi/ffi.dart';
 
 Future<void> main() async {
   ReceivePort port = ReceivePort();
-  KeeperPort.publish(KeeperPort.variable, 0, port.sendPort.nativePort);
+  String name = KeeperPort.variableOf(const PgDriver());
+  KeeperPort.publish(name, 0, port.sendPort.nativePort);
   PgNativePool pool = PgNativePool.open(
     host: '127.0.0.1',
     port: 1,

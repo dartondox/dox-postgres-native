@@ -175,7 +175,7 @@ final class _Solo extends _Request {
   /// The server stopped after a chunk.
   void suspend() {
     PgNativeResult? result = _result();
-    if (result == null) _Broken.badMessage();
+    if (result == null) _driver.badMessage();
     rows = null;
     maps = null;
     given = true;

@@ -58,17 +58,6 @@ final class _Stmt {
   }
 }
 
-/// The connection can not go on.
-final class _Broken implements Exception {
-  _Broken(this.error);
-
-  final Object error;
-
-  static Never badMessage() => throw _Broken(
-    PgException('dox_postgres_native: bad message from the server'),
-  );
-}
-
 /// One Postgres connection.
 ///
 /// Queries use the extended query protocol, pipelined: many can wait for
@@ -132,7 +121,7 @@ final class _Conn extends _ParamWriter {
   bool _stale = false;
 
   /// null: plain text
-  _Secure? _tls;
+  Secure? _tls;
 
   /// for the [Tls] object of this socket, see [Tls.borrow]. 0: none.
   int _ticket = 0;
@@ -235,7 +224,7 @@ final class _Conn extends _ParamWriter {
     use = engine.poller.newUse();
     engine.conns[fd] = this;
     _key = key;
-    if (ticket != 0) _tls = _Secure(Tls.borrow(ticket), fd);
+    if (ticket != 0) _tls = Secure(_driver, Tls.borrow(ticket), fd);
     _names = state[0]! as int;
     _uses = state[1]! as int;
     _count = state[2]! as int;
@@ -289,7 +278,7 @@ final class _Conn extends _ParamWriter {
 
   /// The pool gets this free connection for another isolate.
   void give() {
-    _Secure? tls = _tls;
+    Secure? tls = _tls;
     // With a part of a record on the way only this isolate can go on. That is
     // rare, so a new connection takes this place.
     if (_old || tls != null && !tls.isIdle) return close();
@@ -353,7 +342,7 @@ final class _Conn extends _ParamWriter {
     if (count < 0) {
       int error = c.errno();
       if (c.isWait(error)) return;
-      return lost(_talkError(error));
+      return lost(_driver.talkError(error));
     }
     if (count == 0) return lost(PgException('connection closed'));
     if (count > 1) {
@@ -365,7 +354,7 @@ final class _Conn extends _ParamWriter {
     switch (b[0]) {
       case 0x53: // S
         try {
-          _tls = _Secure(Tls.borrow(_ticket), _fd);
+          _tls = Secure(_driver, Tls.borrow(_ticket), _fd);
         } on TlsException catch (e) {
           return lost(pool.config.tlsError(e.message));
         }
@@ -381,14 +370,14 @@ final class _Conn extends _ParamWriter {
   }
 
   void _shake() {
-    _Secure secure = _tls!;
+    Secure secure = _tls!;
     Tls tls = secure.tls;
     while (true) {
       switch (secure.shake()) {
         case Tls.wait:
           // some records can wait for the socket
           return _Engine.instance.touch(this);
-        case Tls.ask when !Ssl.checks(pool.settings!.sslMode):
+        case Tls.ask when !pool.settings!.checksTls:
           tls.accept(true);
           secure.judged();
         case Tls.ask:
@@ -401,7 +390,7 @@ final class _Conn extends _ParamWriter {
         case Tls.failed:
           return lost(
             pool.config.tlsError(
-              _Secure.why(tls.verifyError, tls.failure.message),
+              Secure.why(tls.verifyError, tls.failure.message),
             ),
           );
         default:
@@ -417,12 +406,12 @@ final class _Conn extends _ParamWriter {
   void _judged(int error) {
     if (state != shaking) return;
     if (error != 0) return _refused(error);
-    _Secure secure = _tls!;
+    Secure secure = _tls!;
     secure.tls.judge(0);
     secure.judged();
     try {
       _shake();
-    } on _Broken catch (e) {
+    } on Broken catch (e) {
       lost(e.error);
     }
   }
@@ -431,7 +420,7 @@ final class _Conn extends _ParamWriter {
 
   /// The certificate is bad.
   void _refused(int error) {
-    lost(pool.config.tlsError(_Secure.why(error, 'bad certificate ($error)')));
+    lost(pool.config.tlsError(Secure.why(error, 'bad certificate ($error)')));
   }
 
   // ---- requests ----
@@ -767,14 +756,14 @@ final class _Conn extends _ParamWriter {
   /// writable.
   void flush() {
     if (state == closed || state == dialing) return;
-    _Secure? tls = _tls;
+    Secure? tls = _tls;
     if (tls != null) return _flushTls(tls);
     while (_sent < _len) {
       int count = c.sendPartAt(_fd, _out, _sent, _len - _sent);
       if (count < 0) {
         int error = c.errno();
         if (c.isWait(error)) break;
-        return lost(_talkError(error));
+        return lost(_driver.talkError(error));
       }
       _sent += count;
     }
@@ -791,7 +780,7 @@ final class _Conn extends _ParamWriter {
     if (blocked != _blocked) _setBlocked(blocked);
   }
 
-  void _flushTls(_Secure tls) {
+  void _flushTls(Secure tls) {
     bool sent;
     try {
       sent = tls.send();
@@ -800,7 +789,7 @@ final class _Conn extends _ParamWriter {
         _reset();
         sent = tls.send();
       }
-    } on _Broken catch (e) {
+    } on Broken catch (e) {
       return lost(e.error);
     }
     if (sent == _blocked) _setBlocked(!sent);
@@ -811,9 +800,6 @@ final class _Conn extends _ParamWriter {
     int events = blocked ? c.epollIn | c.epollOut : c.epollIn;
     _Engine.instance.poller.set(_fd, events, use: use);
   }
-
-  static PgException _talkError(int error) =>
-      PgException('error communicating with the server: ${c.errorText(error)}');
 
   // ---- receive ----
 
@@ -853,7 +839,7 @@ final class _Conn extends _ParamWriter {
     _Engine engine = _Engine.instance;
     Uint8List b = engine.buffer;
     ByteData d = engine.data;
-    _Secure? tls = _tls;
+    Secure? tls = _tls;
     int filled = _heldLen;
     ByteData? own = _own;
     if (own != null) {
@@ -869,10 +855,10 @@ final class _Conn extends _ParamWriter {
           ? c.recvAt(_fd, b, filled, room)
           : tls.recv(filled == 0 ? b : Uint8List.sublistView(b, filled), room);
       if (count < 0) {
-        if (count == _Secure.wait) break;
+        if (count == Secure.wait) break;
         int error = c.errno();
         if (c.isWait(error)) break;
-        return lost(_talkError(error));
+        return lost(_driver.talkError(error));
       }
       if (count == 0) return lost(PgException('connection closed'));
       filled += count;
@@ -919,7 +905,7 @@ final class _Conn extends _ParamWriter {
         if (state == greeting) _greet(b, d, end);
         if (state == ready) _replies(b, d, end);
         break;
-      } on _Broken catch (e) {
+      } on Broken catch (e) {
         lost(e.error);
         return false;
       } on Object catch (e, stack) {
@@ -951,7 +937,7 @@ final class _Conn extends _ParamWriter {
   static int _endOf(ByteData d, int at, int end) {
     if (end - at < 5) return -1;
     int length = d.getUint32(at + 1);
-    if (length < 4 || length > 0x7fffffff) _Broken.badMessage();
+    if (length < 4 || length > 0x7fffffff) _driver.badMessage();
     int next = at + 1 + length;
     return next > end ? -1 : next;
   }
@@ -969,20 +955,20 @@ final class _Conn extends _ParamWriter {
           try {
             answer = _login.answer(Uint8List.sublistView(b, at + 5, next));
           } on PgException catch (e) {
-            throw _Broken(e);
+            throw Broken(e);
           }
           if (answer != null) {
             _bytes(answer);
             _Engine.instance.touch(this);
           }
         case 0x45: // E
-          throw _Broken(_serverError(b, at + 5, next));
+          throw Broken(_serverError(b, at + 5, next));
         case 0x4b: // K
-          if (next - at < 13) _Broken.badMessage();
+          if (next - at < 13) _driver.badMessage();
           Uint8List key = _key = b.sublist(at + 5, next);
           _Engine.instance.link.send(Say.key, <Object>[slot, key]);
         case 0x5a: // Z
-          if (!_login.isDone) throw _Broken(_login.outOfOrder());
+          if (!_login.isDone) throw Broken(_login.outOfOrder());
           state = ready;
           _last = _Engine.instance.now;
           if (pool.maxAge != 0) _Engine.instance.dueAt(_born + pool.maxAge);
@@ -1006,8 +992,8 @@ final class _Conn extends _ParamWriter {
         // ParameterStatus, Notice, Notification: for no request
         if (type == 0x53 || type == 0x4e || type == 0x41) continue;
         // eg. the server shuts down
-        if (type == 0x45) throw _Broken(_serverError(b, at, next));
-        throw _Broken(
+        if (type == 0x45) throw Broken(_serverError(b, at, next));
+        throw Broken(
           PgException('dox_postgres_native: an answer for no request'),
         );
       }
@@ -1116,7 +1102,7 @@ final class _Conn extends _ParamWriter {
     Map<int, String> fields = <int, String>{};
     while (at < end && b[at] != 0) {
       int zero = b.indexOf(0, at + 1);
-      if (zero < 0 || zero >= end) _Broken.badMessage();
+      if (zero < 0 || zero >= end) _driver.badMessage();
       // a bad byte must not hide the real error behind a FormatException
       fields[b[at]] = const Utf8Decoder(allowMalformed: true)
           .convert(b, at + 1, zero);
@@ -1142,7 +1128,7 @@ final class _Conn extends _ParamWriter {
 
   void _setColumns(_Request request, _Columns columns) {
     // rows came before their columns
-    if (request.rows != null || request.maps != null) _Broken.badMessage();
+    if (request.rows != null || request.maps != null) _driver.badMessage();
     request.columns = columns;
     if (request.parsing) request.stmt?.columns = columns;
   }
@@ -1151,24 +1137,24 @@ final class _Conn extends _ParamWriter {
   /// The values come straight from the receive buffer.
   static void _row(_Request request, Uint8List b, ByteData d, int at, int end) {
     _Columns? columns = request.columns ??= request.stmt?.columns;
-    if (columns == null) _Broken.badMessage();
+    if (columns == null) _driver.badMessage();
     List<int> oids = columns.oids;
     List<int> sizes = columns.sizes;
     int count = oids.length;
-    if (end - at < 2 || d.getUint16(at) != count) _Broken.badMessage();
+    if (end - at < 2 || d.getUint16(at) != count) _driver.badMessage();
     at += 2;
     if (!request.fast) {
       List<String> names = columns.names;
       Map<String, dynamic> row = <String, dynamic>{};
       for (int i = 0; i < count; i++) {
-        if (end - at < 4) _Broken.badMessage();
+        if (end - at < 4) _driver.badMessage();
         int length = d.getInt32(at);
         at += 4;
         if (length < 0) {
           row[names[i]] = null;
           continue;
         }
-        if (length > end - at) _Broken.badMessage();
+        if (length > end - at) _driver.badMessage();
         int size = sizes[i];
         if (size != length && size != 0) {
           _ValueCheck.check(oids[i], size, d, at, length);
@@ -1181,11 +1167,11 @@ final class _Conn extends _ParamWriter {
     }
     List<Object?> values = List<Object?>.filled(count, null);
     for (int i = 0; i < count; i++) {
-      if (end - at < 4) _Broken.badMessage();
+      if (end - at < 4) _driver.badMessage();
       int length = d.getInt32(at);
       at += 4;
       if (length < 0) continue; // null
-      if (length > end - at) _Broken.badMessage();
+      if (length > end - at) _driver.badMessage();
       int size = sizes[i];
       if (size != length && size != 0) {
         _ValueCheck.check(oids[i], size, d, at, length);

@@ -88,11 +88,11 @@ final class _Peers {
       int at = 0;
       while (at < rows.length) {
         int next = _Conn._endOf(data, at, rows.length);
-        if (next < 0) _Broken.badMessage();
+        if (next < 0) _driver.badMessage();
         _Conn._row(request, rows, data, at + 5, next);
         at = next;
       }
-    } on _Broken catch (e) {
+    } on Broken catch (e) {
       return request.fail(e.error);
     } on Object catch (e, stack) {
       return request.fail(_Conn._unreadable(e), stack);

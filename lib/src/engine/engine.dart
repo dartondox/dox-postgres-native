@@ -17,7 +17,7 @@ final class _Pool {
   _Pool? same;
 
   // the settings, see [use]
-  PoolSettings? settings;
+  PgSettings? settings;
   LoginConfig get config => settings!.config;
 
   /// the most connections of all isolates
@@ -79,7 +79,7 @@ final class _Pool {
   /// it never had.
   void schemaChanged() => schema.value = _Engine.instance.newId();
 
-  void use(PoolSettings settings) {
+  void use(PgSettings settings) {
     this.settings = settings;
     max = settings.max;
     timeout = settings.timeout;
@@ -337,11 +337,11 @@ final class _Engine {
   /// The pool of another isolate asks the keeper at its first request.
   _Pool find(int handle) => _pools[handle] ??= _Pool(handle);
 
-  int open(PoolSettings settings) {
+  int open(PgSettings settings) {
     String key = settings.key;
     _Pool? pool = _byKey[key];
     if (pool == null) {
-      Ssl.check(settings.sslMode, settings.rootCert);
+      PgDriver.check(settings);
       pool = _Pool(newId())..use(settings);
       link.start();
       _byKey[key] = _pools[pool.handle] = pool;
@@ -626,7 +626,7 @@ final class _Engine {
       // the loop must go on for the other connections
       try {
         conn.onEvents(poller.eventsAt(i));
-      } on _Broken catch (e) {
+      } on Broken catch (e) {
         conn.lost(e.error);
       } on Object catch (e) {
         conn.lost(PgException('dox_postgres_native: $e'));

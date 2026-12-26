@@ -4,4 +4,4 @@ library;
 
 export 'src/exceptions.dart';
 export 'src/pool.dart'
-    hide debugKeeperMessages, debugRowValues, debugSetTimeout;
+    hide PgDriver, debugKeeperMessages, debugRowValues, debugSetTimeout;

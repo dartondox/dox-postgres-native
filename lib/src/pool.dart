@@ -10,24 +10,22 @@ import 'dart:typed_data';
 
 import 'package:dox_io/libc.dart' as c;
 import 'package:dox_io/poller.dart';
+import 'package:dox_io/pool.dart';
 import 'package:dox_io/tls.dart';
 import 'package:dox_io/waker.dart';
 import 'package:dox_postgres_native/src/engine/cancel.dart';
-import 'package:dox_postgres_native/src/engine/keeper.dart';
 import 'package:dox_postgres_native/src/engine/login.dart';
-import 'package:dox_postgres_native/src/engine/share.dart';
-import 'package:dox_postgres_native/src/engine/ssl.dart';
-import 'package:dox_postgres_native/src/engine/statements.dart';
+import 'package:dox_postgres_native/src/engine/settings.dart';
 import 'package:dox_postgres_native/src/exceptions.dart';
 import 'package:dox_postgres_native/src/sql.dart';
 
 part 'engine/connection.dart';
+part 'engine/driver.dart';
 part 'engine/engine.dart';
 part 'engine/link.dart';
 part 'engine/param_writer.dart';
 part 'engine/peers.dart';
 part 'engine/request.dart';
-part 'engine/tls.dart';
 
 /// The rows of one query. Values are Dart types: `int`, `double`, `bool`,
 /// `String` (also for `numeric`, `uuid` and `time`), `DateTime` in UTC,
@@ -216,7 +214,7 @@ class PgNativePool {
     }
     return PgNativePool.fromHandle(
       _Engine.instance.open(
-        PoolSettings(
+        PgSettings(
           LoginConfig(
             host: host,
             port: port,
@@ -688,7 +686,7 @@ class _Columns {
         _Stmt._same(known.head, Uint8List.sublistView(b, at, end))) {
       return known;
     }
-    if (end - at < 2) _Broken.badMessage();
+    if (end - at < 2) _driver.badMessage();
     ByteData d = ByteData.sublistView(b);
     int count = d.getUint16(at);
     List<String> names = <String>[];
@@ -696,7 +694,7 @@ class _Columns {
     int p = at + 2;
     for (int i = 0; i < count; i++) {
       int zero = p < end ? b.indexOf(0, p) : -1;
-      if (zero < 0 || end - zero < 19) _Broken.badMessage();
+      if (zero < 0 || end - zero < 19) _driver.badMessage();
       names.add(const Utf8Decoder(allowMalformed: true).convert(b, p, zero));
       oids.add(d.getUint32(zero + 7));
       p = zero + 19;

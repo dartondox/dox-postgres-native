@@ -44,7 +44,7 @@ final class _Link {
     if (_keeper != 0) return;
     // Windows: before the first use of a socket of another isolate
     c.startup();
-    _keeper = KeeperPort.find();
+    _keeper = KeeperPort.find(_driver);
     post(Say.hello, <Object>[_engine.tag, _port.sendPort]);
   }
 
@@ -211,7 +211,7 @@ final class _Link {
   void _answer(int handle, _Pool pool, int id, String key, int schema) {
     // the pool of another isolate, with no settings yet
     if (pool.settings == null && !pools.containsKey(id)) {
-      pool.use(PoolSettings.parse(key));
+      pool.use(PgSettings.parse(key));
       for (_Request request in pool.queue) {
         _engine.dueAt(request.at + pool.timeout);
       }
