@@ -51,6 +51,7 @@ final class PgDriver extends PoolDriver {
 
   @override
   Future<Stopped> stop(StopJob job) async {
+    // its error is a [Stopped.unknown]
     await CancelRequest.send(job.address, job.settings.port, job.key);
     return Stopped.maybe;
   }

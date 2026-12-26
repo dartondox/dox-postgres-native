@@ -405,9 +405,9 @@ class PgNativePool {
 
   /// Gives back this open of the pool. Isolates that open the same
   /// settings share one pool, and the last [close] closes it for all of
-  /// them. Running queries finish. Call it once per [PgNativePool.open];
-  /// a pool from [PgNativePool.fromHandle] is closed by the isolate that
-  /// opened it.
+  /// them. Running queries finish. Call it once per [PgNativePool.open], in
+  /// the isolate that opened the pool: a pool from [PgNativePool.fromHandle],
+  /// or a copy that was sent to another isolate, closes only itself.
   void close() {
     if (_closed) return;
     _closed = true;

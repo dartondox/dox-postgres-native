@@ -5,6 +5,7 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:dox_postgres_native/dox_postgres_native.dart';
+import 'package:dox_postgres_native/src/engine/cancel.dart';
 import 'package:test/test.dart';
 
 import 'fake_server.dart';
@@ -192,6 +193,69 @@ void main() {
     await server.stop();
   });
 
+  test('a cancel with no answer does not hit the next query', () async {
+    CancelRequest.wait = const Duration(milliseconds: 300);
+    addTearDown(() => CancelRequest.wait = const Duration(seconds: 15));
+    List<int> askedOn = <int>[];
+    Completer<void> isCancelled = Completer<void>();
+    FakeServer server = await FakeServer.start((
+      Socket client,
+      int number,
+      int step,
+      Uint8List b,
+    ) {
+      if (b.length >= 8 && ByteData.sublistView(b).getUint32(4) == 80877102) {
+        // the server has it, and says nothing
+        return isCancelled.complete();
+      }
+      if (step == 0) return client.add(FakeServer.login);
+      askedOn.add(number);
+      if (askedOn.length > 1) return client.add(FakeServer.done);
+      isCancelled.future.then((_) => client.add(FakeServer.done));
+    });
+    PgNativePool pool = PgNativePool.open(
+      host: '127.0.0.1',
+      port: server.port,
+      user: 'u',
+      database: 'd',
+      maxConnections: 1,
+    );
+    PgCancelToken token = PgCancelToken();
+    Future<PgNativeResult> first = pool.query('SELECT 1', cancelToken: token);
+    while (askedOn.isEmpty) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    token.cancel();
+    await isCancelled.future;
+    expect((await pool.query('SELECT 2')).rows, isEmpty);
+    expect(askedOn.first, 0);
+    expect(askedOn.last, isNot(0), reason: 'the cancel can still come there');
+    // it ended before its cancel
+    expect((await first).rows, isEmpty);
+    pool.close();
+    await server.stop();
+  });
+
+  test('only the isolate that opened a pool can close it', () async {
+    FakeServer server = await FakeServer.start(
+      (Socket client, int number, int step, Uint8List b) =>
+          client.add(step == 0 ? FakeServer.login : FakeServer.done),
+    );
+    PgNativePool pool = PgNativePool.open(
+      host: '127.0.0.1',
+      port: server.port,
+      user: 'u',
+      database: 'd',
+      maxConnections: 1,
+    );
+    expect((await pool.query('SELECT 1')).rows, isEmpty);
+    await Isolate.run(_closeCopy(pool));
+    expect((await pool.query('SELECT 1')).rows, isEmpty);
+    pool.close();
+    expect(() => pool.query('SELECT 1'), throwsStateError);
+    await server.stop();
+  });
+
   test('a value of a wrong length fails its query only', () async {
     // 2 bytes for an int4, then a good answer for the next query
     Object? got = await reply(<int>[
@@ -353,3 +417,7 @@ Future<int> _rowsOf(int handle) async =>
             .timeout(const Duration(seconds: 5)))
         .rows
         .length;
+
+/// Closes a sent copy of [pool]. Made here, so no other object goes with it.
+void Function() _closeCopy(PgNativePool pool) =>
+    () => pool.close();
