@@ -159,12 +159,14 @@ final class _Relay extends _Request {
 
   // ponytail: all rows in one block, and a copy on the way. The other isolate
   // makes all rows of a query at once too.
-  final _ParamWriter _rows = _ParamWriter();
+  /// null: no row yet, as for each commit
+  _ParamWriter? _rows;
   Uint8List? _failure;
 
   /// The DataRow in `b[at..end]`, with its head.
-  void row(Uint8List b, int at, int end) =>
-      _rows._bytes(Uint8List.sublistView(b, at, end));
+  void row(Uint8List b, int at, int end) => (_rows ??= _ParamWriter(
+    1 << 10,
+  ))._bytes(Uint8List.sublistView(b, at, end));
 
   /// The ErrorResponse in `b[at..end]`.
   void refused(Uint8List b, int at, int end) => _failure ??= b.sublist(at, end);
@@ -186,11 +188,12 @@ final class _Relay extends _Request {
 
   void _answer(Object? error) {
     bool works = error == null;
+    _ParamWriter? rows = _rows;
     _to.send(<Object?>[
       Say.done,
       _key,
       works ? (columns ?? stmt?.columns)?.head : null,
-      works ? _rows._out.sublist(0, _rows._len) : _none,
+      works && rows != null ? rows._out.sublist(0, rows._len) : _none,
       works ? null : _failure,
       works || _failure != null
           ? null

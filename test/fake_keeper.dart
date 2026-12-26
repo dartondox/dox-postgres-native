@@ -4,6 +4,7 @@
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:dox_postgres_native/dox_postgres_native.dart';
 import 'package:dox_postgres_native/src/engine/keeper.dart';
@@ -49,5 +50,7 @@ Future<void> main() async {
 final List<Object?> takeState = <Object?>[
   0,
   0,
-  TransferableTypedData.fromList(const <Never>[]),
+  <Object?>[0, 0, 0, Uint8List(0)],
+  0,
+  0,
 ];

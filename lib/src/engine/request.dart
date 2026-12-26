@@ -24,9 +24,12 @@ base class _Request {
   /// the next request on the same connection
   _Request? next;
 
-  /// The formats and values of its Bind message: for a request that waits,
-  /// and for the second try. Null when it was not encoded yet.
+  /// The formats and values of its Bind message: for a request that waits, and
+  /// for the second try when it has no [values].
   Uint8List? tail;
+
+  /// For the second try: its values, when nobody can change them.
+  List<Object?>? values;
 
   /// Per parameter 1 for `bytea`, else 0. Null when all are 0, as in most
   /// queries.

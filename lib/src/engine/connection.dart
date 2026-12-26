@@ -2,7 +2,7 @@ part of '../pool.dart';
 
 /// A prepared statement of one connection.
 final class _Stmt {
-  _Stmt(this.key, this.sql, this.binary, this.name, [this._head]);
+  _Stmt(this.key, this.sql, this.binary, this.name, [this._head, this.at = -1]);
 
   final int key;
 
@@ -14,6 +14,9 @@ final class _Stmt {
 
   /// with the zero byte at its end
   final Uint8List name;
+
+  /// Its place in [MovedStatements], -1 for one that this isolate prepared.
+  final int at;
 
   /// The RowDescription of a statement that another isolate prepared, until
   /// its first use here.
@@ -184,11 +187,19 @@ final class _Conn extends _ParamWriter {
   /// requests with no answer
   int load = 0;
 
+  /// the ones that this isolate used
   final Map<int, _Stmt> _stmts = <int, _Stmt>{};
 
-  /// Statements that are not in [_stmts] after an error, but the server may
-  /// still have them. The next query closes them.
-  List<_Stmt> _closing = <_Stmt>[];
+  /// The ones of the isolates before. In memory of the keeper, so null after
+  /// [close].
+  MovedStatements? _moved;
+
+  /// how many the server has, also the ones that are only in [_moved]
+  int _count = 0;
+
+  /// The names of statements that are not in [_stmts] after an error, but the
+  /// server may still have them. The next query closes them.
+  List<Uint8List> _closing = <Uint8List>[];
   int _uses = 0;
   int _names = 0;
 
@@ -207,13 +218,16 @@ final class _Conn extends _ParamWriter {
   }
 
   /// It is ready: another isolate used the socket [fd] and gave it to the pool.
-  /// [ticket]: 0 for plain text.
+  /// [ticket]: 0 for plain text. [state]: of its [_save]. [log], [length]: see
+  /// [MovedStatements].
   void take(
     int fd,
     String address,
     int ticket,
     Uint8List? key,
-    Uint8List state,
+    List<Object?> state,
+    int log,
+    int length,
   ) {
     _Engine engine = _Engine.instance;
     _fd = fd;
@@ -222,7 +236,16 @@ final class _Conn extends _ParamWriter {
     engine.conns[fd] = this;
     _key = key;
     if (ticket != 0) _tls = _Secure(Tls.borrow(ticket), fd);
-    _restore(_StateReader(state));
+    _names = state[0]! as int;
+    _uses = state[1]! as int;
+    _count = state[2]! as int;
+    Uint8List closing = state[3]! as Uint8List;
+    for (int at = 0; at < closing.length;) {
+      int end = closing.indexOf(0, at) + 1;
+      _closing.add(closing.sublist(at, end));
+      at = end;
+    }
+    if (length > 0) _moved = MovedStatements(log, length);
     this.state = ready;
     _update();
     if (pool.maxAge != 0) engine.dueAt(_born + pool.maxAge);
@@ -231,42 +254,28 @@ final class _Conn extends _ParamWriter {
     engine.watch();
   }
 
-  void _restore(_StateReader from) {
-    _names = from.number();
-    _uses = from.number();
-    for (int i = from.number(); i > 0; i--) {
-      _closing.add(_Stmt(0, _unnamed, null, from.some()));
-    }
-    while (!from.isDone) {
-      _Stmt stmt = _Stmt(
-        from.number(),
-        from.some(),
-        from.bytes(),
-        from.some(),
-        from.some(),
-      )..used = from.number();
-      _stmts[stmt.key] = stmt;
-    }
-  }
-
-  TransferableTypedData _save() {
-    _StateWriter to = _StateWriter()
-      ..number(_names)
-      ..number(_uses)
-      ..number(_closing.length);
-    for (_Stmt stmt in _closing) {
-      to.bytes(stmt.name);
-    }
+  /// The state for [take] of the next isolate, and in [fresh] the statements
+  /// that the keeper does not have yet.
+  List<Object?> _save(BytesBuilder fresh) {
     for (_Stmt stmt in _stmts.values) {
-      to
-        ..number(stmt.key)
-        ..bytes(stmt.sql)
-        ..bytes(stmt.binary)
-        ..bytes(stmt.name)
-        ..bytes(stmt._head ?? stmt.columns!.head)
-        ..number(stmt.used);
+      if (stmt.at >= 0) {
+        _moved!.use(stmt.at, stmt.used);
+        continue;
+      }
+      fresh.add(
+        MovedStatements.record(
+          stmt.key,
+          stmt.used,
+          stmt.sql,
+          stmt.binary,
+          stmt.name,
+          stmt.columns!.head,
+        ),
+      );
     }
-    return to.take();
+    BytesBuilder closing = BytesBuilder();
+    _closing.forEach(closing.add);
+    return <Object?>[_names, _uses, _count, closing.takeBytes()];
   }
 
   /// Nothing uses it, and nothing is on the way: another isolate can have it.
@@ -284,13 +293,21 @@ final class _Conn extends _ParamWriter {
     // With a part of a record on the way only this isolate can go on. That is
     // rare, so a new connection takes this place.
     if (_old || tls != null && !tls.isIdle) return close();
-    TransferableTypedData moved = _save();
+    BytesBuilder fresh = BytesBuilder(copy: false);
+    List<Object?> state = _save(fresh);
     int slot = this.slot;
     // no [Say.lost] for it
     this.slot = 0;
-    // it also gives the [Tls] object back, before the message says so
+    // Nothing here uses the [Tls] object and [_moved] after this, and only then
+    // the message says so.
     close();
-    _Engine.instance.link.give(slot, _last, tls != null, moved);
+    _Engine.instance.link.give(
+      slot,
+      _last,
+      tls != null,
+      state,
+      fresh.takeBytes(),
+    );
   }
 
   /// Gives the socket back for one to the next address. [why]: what this one
@@ -538,7 +555,8 @@ final class _Conn extends _ParamWriter {
     _freed();
   }
 
-  /// Writes [request] to the buffer. [values]: used when it has no tail.
+  /// Writes [request] to the buffer. [values]: used when it has no tail. The
+  /// app does not change this list later.
   void write(_Request request, List<Object?> values) {
     switch (request.kind) {
       case _Request.isQuery:
@@ -597,7 +615,7 @@ final class _Conn extends _ParamWriter {
     // the second try: the unnamed statement, with its own Parse
     bool named = !request.again;
     int key = named ? _keyOf(request) : 0;
-    _Stmt? stmt = named ? _stmts[key] : null;
+    _Stmt? stmt = named ? _stmts[key] ?? _fromMoved(key, request) : null;
     _Stmt? evicted;
     bool cached = stmt != null && stmt.isFor(request);
     try {
@@ -609,8 +627,8 @@ final class _Conn extends _ParamWriter {
           request.binary,
           named ? ascii.encode('s${++_names}\x00') : _unnamed,
         );
-        for (_Stmt old in _closing) {
-          _statement(0x43, old.name); // Close
+        for (Uint8List name in _closing) {
+          _statement(0x43, name); // Close
         }
         if (evicted != null) _statement(0x43, evicted.name);
         _parse(stmt);
@@ -626,8 +644,12 @@ final class _Conn extends _ParamWriter {
       } else {
         int at = _len;
         _tail(values, request.binary);
-        // For the second try. The app can change its values until then.
-        request.tail = _out.sublist(at, _len);
+        // For the second try. The app can change a list or a map until then.
+        if (_fixed) {
+          request.values = values;
+        } else {
+          request.tail = _out.sublist(at, _len);
+        }
       }
       _ends(bind);
       if (request is _Solo && request.chunk > 0) {
@@ -645,9 +667,10 @@ final class _Conn extends _ParamWriter {
     request.stmt = stmt;
     stmt.used = ++_uses;
     if (cached) return;
-    if (_closing.isNotEmpty) _closing = <_Stmt>[];
-    if (evicted != null) _stmts.remove(evicted.key);
+    if (_closing.isNotEmpty) _closing = <Uint8List>[];
+    if (evicted != null) _drop(evicted);
     _stmts[key] = stmt;
+    _count++;
   }
 
   static final Uint8List _unnamed = Uint8List(1);
@@ -655,12 +678,52 @@ final class _Conn extends _ParamWriter {
   /// The statement to close for a new one, or null while there is room.
   // ponytail: a scan, only for a new statement over the limit
   _Stmt? _oldest() {
-    if (_stmts.length < _maxStmts) return null;
+    if (_count < _maxStmts) return null;
     _Stmt? oldest;
     for (_Stmt stmt in _stmts.values) {
       if (oldest == null || stmt.used < oldest.used) oldest = stmt;
     }
-    return oldest;
+    MovedStatements? moved = _moved;
+    if (moved == null) return oldest;
+    int least = oldest?.used ?? _uses + 1;
+    int found = -1;
+    for (int at = 0; at < moved.end; at = moved.next(at)) {
+      if (!moved.isLive(at) || moved.used(at) >= least) continue;
+      // it has a newer time here
+      if (_stmts.containsKey(moved.key(at))) continue;
+      least = moved.used(at);
+      found = at;
+    }
+    return found < 0 ? oldest : _movedAt(moved, found, _unnamed, null);
+  }
+
+  /// The statement of another isolate for [key]. The caller checks if it is for
+  /// this request: a hash can be the same for two.
+  _Stmt? _fromMoved(int key, _Request request) {
+    MovedStatements? moved = _moved;
+    if (moved == null) return null;
+    int at = moved.find(key);
+    if (at < 0) return null;
+    Uint8List sql = request.sql.sql;
+    Uint8List? binary = request.binary;
+    return moved.isFor(at, sql, binary)
+        ? _stmts[key] = _movedAt(moved, at, sql, binary)
+        : _movedAt(moved, at, _unnamed, null);
+  }
+
+  /// [_unnamed] as [sql]: no request has it.
+  static _Stmt _movedAt(
+    MovedStatements moved,
+    int at,
+    Uint8List sql,
+    Uint8List? binary,
+  ) => _Stmt(moved.key(at), sql, binary, moved.name(at), moved.head(at), at);
+
+  /// The server does not have [stmt] any more, or soon.
+  void _drop(_Stmt stmt) {
+    _stmts.remove(stmt.key);
+    if (stmt.at >= 0) _moved?.remove(stmt.at);
+    _count--;
   }
 
   /// The start of a message: where its length goes.
@@ -1014,7 +1077,7 @@ final class _Conn extends _ParamWriter {
         ..columns = null
         ..rows = null
         ..maps = null;
-      return write(request, const <Object?>[]);
+      return write(request, request.values ?? const <Object?>[]);
     }
     // a failed BEGIN: no transaction on this connection
     if (request.kind == _Request.isBegin && tx == request.tx) {
@@ -1037,8 +1100,8 @@ final class _Conn extends _ParamWriter {
       bool old = error.code == '26000' || error.code == '0A000';
       if ((old || request.parsing && stmt.columns == null) &&
           identical(_stmts[stmt.key], stmt)) {
-        _stmts.remove(stmt.key);
-        _closing.add(stmt);
+        _drop(stmt);
+        _closing.add(stmt.name);
       }
       if (old && !request.parsing) request.again = true;
     }
@@ -1228,6 +1291,7 @@ final class _Conn extends _ParamWriter {
     _early = <_Request>[];
     _solo = null;
     _held = _own = null;
+    _moved = null;
     load = 0;
     if (slot != 0) {
       _Engine.instance.link.lost(

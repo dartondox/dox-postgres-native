@@ -27,9 +27,10 @@ PgNativePool openPool(
   String app,
   int max, [
   Duration timeout = const Duration(seconds: 300),
+  CountingProxy? proxy,
 ]) => PgNativePool.open(
-  host: host,
-  port: port,
+  host: proxy == null ? host : 'localhost',
+  port: proxy?.port ?? port,
   user: 'postgres',
   password: 'postgres',
   database: 'postgres',
@@ -310,15 +311,14 @@ void _keeper() {
     to.send(<Object>[Say.open, me, 1, settings(0).key]);
     int pool = (await next(Say.pool))[2] as int;
     void want() => to.send(<Object>[Say.want, me, pool, 0, 1, false]);
-    void give(Object? slot) => to.send(<Object?>[
+    void give(Object? slot, [Uint8List? fresh]) => to.send(<Object?>[
       Say.give,
       me,
       slot,
       Timeline.now,
       false,
-      TransferableTypedData.fromList(<Uint8List>[
-        Uint8List.fromList(<int>[1, 2, 3]),
-      ]),
+      <Object?>[1, 2, 3],
+      fresh ?? Uint8List(8),
     ]);
 
     want();
@@ -330,10 +330,8 @@ void _keeper() {
     List<Object?> take = await next(Say.take);
     expect(take[2], isNot(grant[2]), reason: 'another slot');
     expect(take[3], grant[3], reason: 'the same socket');
-    expect(
-      (take[9] as TransferableTypedData).materialize().asUint8List(),
-      <int>[1, 2, 3],
-    );
+    expect(take[9], <int>[1, 2, 3]);
+    expect(take[11], 8, reason: 'the statements');
     // the old slot is no slot any more
     to.send(<Object?>[Say.lost, me, grant[2], false, false, false]);
     // bytes that came while it is parked: another one opens
@@ -351,6 +349,15 @@ void _keeper() {
     give(grant[2]);
     clients.current.destroy();
     await Future<void>.delayed(const Duration(milliseconds: 100));
+    want();
+    grant = await next(Say.grant);
+    await clients.moveNext();
+    // The keeper can not keep these statements, and can not read these
+    // settings. Both times it goes on, and the slot gets free.
+    to.send(<Object>[Say.calm, me, pool]);
+    give(grant[2], Uint8List(3));
+    to.send(<Object>[Say.open, me, 9, 'no settings']);
+    clients.current.listen(null, onDone: clients.current.destroy);
     want();
     await next(Say.grant);
     await clients.moveNext();
@@ -805,13 +812,14 @@ void _connections([bool Function()? works]) {
   test('500 kills at any time: no leak, no wrong answer', () async {
     if (skipped()) return;
     String app = 'dpg_kills_$pid';
-    PgNativePool pool = openPool(app, 3);
+    // it sees each connection, also one that lives between two looks
+    CountingProxy proxy = await CountingProxy.start(port);
+    PgNativePool pool = openPool(app, 3, const Duration(seconds: 300), proxy);
     await pool.query('SELECT 1');
     Random random = Random(7);
     ReceivePort wrong = ReceivePort();
     List<Object?> bad = <Object?>[];
     wrong.listen(bad.add);
-    int most = 0;
     bool running = true;
     int before = 0;
 
@@ -829,13 +837,6 @@ void _connections([bool Function()? works]) {
       }
     }
 
-    Future<void> watch() async {
-      while (running) {
-        most = max(most, await count(app));
-        await Future<void>.delayed(const Duration(milliseconds: 5));
-      }
-    }
-
     // the files of the killed helpers close soon after
     Future<void> rest() async {
       for (int i = 0; i < 100 && sockets() > before; i++) {
@@ -845,8 +846,8 @@ void _connections([bool Function()? works]) {
 
     await Future.wait(<Future<void>>[for (int i = 0; i < 4; i++) lane(5)]);
     await Future<void>.delayed(const Duration(seconds: 1));
-    before = sockets() + 3;
-    Future<void> watching = watch();
+    // the proxy has 2 for each connection in this process too
+    before = sockets() - 2 * proxy.open + 3;
     // this isolate wants connections too
     int own = 0;
     Future<void> mine() async {
@@ -865,8 +866,7 @@ void _connections([bool Function()? works]) {
     await Future.wait(<Future<void>>[for (int i = 0; i < 4; i++) lane(120)])
         .timeout(const Duration(seconds: 80));
     running = false;
-    await Future.wait(<Future<void>>[watching, asking])
-        .timeout(const Duration(seconds: 10));
+    await asking.timeout(const Duration(seconds: 10));
     List<int> txs = await Future.wait(<Future<int>>[
       for (int i = 0; i < 3; i++) pool.begin(),
     ]).timeout(const Duration(seconds: 5));
@@ -879,11 +879,15 @@ void _connections([bool Function()? works]) {
     wrong.close();
     expect(bad, isEmpty);
     expect(own, greaterThan(10));
-    expect(most, inInclusiveRange(1, 3));
+    expect(proxy.most, 3);
+    // most kills end a connection
+    expect(proxy.all, greaterThan(100));
     pool.close();
     await settle(app, 0);
     await rest();
+    expect(proxy.open, 0);
     expect(sockets(), lessThanOrEqualTo(before));
+    await proxy.stop();
   }, timeout: const Timeout(Duration(seconds: 120)));
 
   test('queries send no message to the keeper after the warm-up', () async {
@@ -931,6 +935,65 @@ void _connections([bool Function()? works]) {
       pool.close();
       await settle(app, 0);
     }
+  });
+
+  test('more statements than a connection keeps, from two isolates', () async {
+    if (skipped()) return;
+    String app = 'dpg_many_$pid';
+    PgNativePool pool = openPool(app, 1);
+    ReceivePort fromChild = ReceivePort();
+    StreamIterator<Object?> msgs = StreamIterator<Object?>(fromChild);
+    await Isolate.spawn(_runner, <Object>[pool.handle, fromChild.sendPort]);
+    await msgs.moveNext();
+    SendPort toChild = msgs.current as SendPort;
+    Future<Object?> run(bool here, String sql) async {
+      if (here) return (await pool.query(sql)).rows.single.values.single;
+      toChild.send(<Object?>[sql, null]);
+      await msgs.moveNext();
+      return (msgs.current as List<Object?>).single;
+    }
+
+    const String backend = 'SELECT pg_backend_pid() AS p';
+    const String count =
+        'SELECT count(*)::int AS n FROM pg_prepared_statements';
+    Object? connection = await run(true, backend);
+    for (int i = 0; i < 700; i++) {
+      expect(await run(i % 3 == 0, 'SELECT $i AS n'), i);
+      // one from long ago that is still there, or not
+      if (i % 7 == 0) {
+        expect(await run(i.isOdd, 'SELECT ${i ~/ 2} AS n'), i ~/ 2);
+      }
+      // an error: its statement goes away at the next one
+      if (i % 50 == 0) {
+        await expectLater(
+          pool.query('SELECT x$i'),
+          throwsA(isA<PgException>()),
+        );
+      }
+    }
+    // the last ones are not prepared again, in both isolates
+    int before = await run(
+      true,
+      'SELECT max(substr(name, 2)::int) AS n '
+      'FROM pg_prepared_statements',
+    ) as int;
+    for (int i = 690; i < 700; i++) {
+      expect(await run(i % 3 != 0, 'SELECT $i AS n'), i);
+    }
+    expect(
+      await run(
+        false,
+        'SELECT max(substr(name, 2)::int) AS n '
+        'FROM pg_prepared_statements',
+      ),
+      before,
+    );
+    expect(await run(false, count), lessThanOrEqualTo(512));
+    expect(await run(true, backend), connection);
+    toChild.send(null);
+    await msgs.cancel();
+    pool.close();
+    await settle(app, 0);
   });
 
   test('the connection of a killed query is not parked', () async {

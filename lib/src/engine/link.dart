@@ -83,9 +83,15 @@ final class _Link {
   }
 
   /// The connection of [slot] is for others now. See [_Conn.give].
-  void give(int slot, int last, bool secure, TransferableTypedData state) {
+  void give(
+    int slot,
+    int last,
+    bool secure,
+    List<Object?> state,
+    Uint8List fresh,
+  ) {
     _slots.remove(slot);
-    send(Say.give, <Object>[slot, last, secure, state]);
+    send(Say.give, <Object>[slot, last, secure, state, fresh]);
   }
 
   // ---- from the keeper ----
@@ -118,17 +124,13 @@ final class _Link {
         Uint8List? cancelKey,
         int born,
         int last,
-        TransferableTypedData state,
+        List<Object?> state,
+        int log,
+        int length,
       ]:
         _Conn? conn = _granted(pools[id], slot, born, last);
         try {
-          conn?.take(
-            fd,
-            address,
-            ticket,
-            cancelKey,
-            state.materialize().asUint8List(),
-          );
+          conn?.take(fd, address, ticket, cancelKey, state, log, length);
         } on Object {
           // never from this package, and then a new one is better
           conn?.close();

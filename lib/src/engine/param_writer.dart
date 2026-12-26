@@ -3,9 +3,14 @@ part of '../pool.dart';
 /// A buffer that grows, for the messages to the server. It writes the
 /// parameters of a query as the server wants them.
 class _ParamWriter {
-  Uint8List _out = Uint8List(_size);
+  _ParamWriter([int size = _size]) : _out = Uint8List(size);
+
+  Uint8List _out;
   late ByteData _outData = ByteData.sublistView(_out);
   int _len = 0;
+
+  /// Nobody can change a value of the last [_tail]: no list, map or bytes.
+  bool _fixed = true;
 
   static const int _size = 1 << 14;
 
@@ -29,6 +34,7 @@ class _ParamWriter {
   void _tail(List<Object?> values, Uint8List? binary) {
     int start = _len;
     int count = values.length;
+    _fixed = binary == null;
     if (count > 0xffff) {
       throw ArgumentError.value(count, 'parameters', 'Must be at most 65535');
     }
@@ -106,10 +112,12 @@ class _ParamWriter {
       _digits(v.inMicroseconds);
       _bytes(' microseconds'.codeUnits);
     } else if (v is Map) {
+      _fixed = false;
       if (inArray) return _quoted(json.encode(v));
       // one pass to UTF-8, with no String between
       _bytes(_jsonOut.convert(v));
     } else if (v is List && v is! Uint8List) {
+      _fixed = false;
       _ensure(1);
       _out[_len++] = 0x7b; // {
       for (int i = 0; i < v.length; i++) {

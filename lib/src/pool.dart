@@ -17,6 +17,7 @@ import 'package:dox_postgres_native/src/engine/keeper.dart';
 import 'package:dox_postgres_native/src/engine/login.dart';
 import 'package:dox_postgres_native/src/engine/share.dart';
 import 'package:dox_postgres_native/src/engine/ssl.dart';
+import 'package:dox_postgres_native/src/engine/statements.dart';
 import 'package:dox_postgres_native/src/exceptions.dart';
 import 'package:dox_postgres_native/src/sql.dart';
 
@@ -26,7 +27,6 @@ part 'engine/link.dart';
 part 'engine/param_writer.dart';
 part 'engine/peers.dart';
 part 'engine/request.dart';
-part 'engine/state.dart';
 part 'engine/tls.dart';
 
 /// The rows of one query. Values are Dart types: `int`, `double`, `bool`,
@@ -315,6 +315,10 @@ class PgNativePool {
         ? ParsedSql.direct(sql)
         : ParsedSql.named(sql);
     List<Object?> values = parsed.bind(parameters);
+    // a second try needs them, and the app can change its list until then
+    if (parameters is List && values.isNotEmpty) {
+      values = List<Object?>.of(values, growable: false);
+    }
     if (_closed || (cancelToken?._cancelled ?? false)) {
       return Future<R>.error(_refusal());
     }

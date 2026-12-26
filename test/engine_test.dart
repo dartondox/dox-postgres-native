@@ -203,6 +203,53 @@ void main() {
     expect(sent.rows.single['b'], bytes);
   });
 
+  test('a second try sends the values of the call', () async {
+    PgNativePool one = open(max: 1);
+    // other settings, or it is the same pool and shares the count of the DDL
+    PgNativePool other = open(max: 2);
+    await other.query('DROP TABLE IF EXISTS pgn_again');
+    await other.query('CREATE TABLE pgn_again (n int, t text)');
+    await other.query("INSERT INTO pgn_again VALUES (1, 'a'), (2, 'b')");
+    const String sql =
+        r'SELECT * FROM pgn_again WHERE n = $1 AND t = ANY($2::text[])';
+    const String plain = r'SELECT * FROM pgn_again WHERE n = $1 AND t = $2';
+    Future<int> run(int columns) async {
+      List<Object?> values = <Object?>[1, 'a'];
+      Future<PgNativeResult> first = one.query(plain, parameters: values);
+      List<String> items = <String>['b'];
+      List<Object?> nested = <Object?>[2, items];
+      Future<PgNativeResult> second = one.query(sql, parameters: nested);
+      Map<String, Object?> named = <String, Object?>{'n': 2};
+      Future<PgNativeResult> third = one.query(
+        'SELECT * FROM pgn_again WHERE n = @n',
+        parameters: named,
+      );
+      // too late for the queries
+      values[0] = 2;
+      items[0] = 'x';
+      nested[0] = 1;
+      named['n'] = 1;
+      expect((await first).rows.single['t'], 'a');
+      expect((await second).rows.single['t'], 'b');
+      expect((await third).rows.single['t'], 'b');
+      expect((await first).columns, hasLength(columns));
+      return (await one.query(
+            'SELECT max(substr(name, 2)::int) AS n FROM pg_prepared_statements',
+          )).rows.single['n']
+          as int;
+    }
+
+    await run(2);
+    int before = await run(2);
+    // [one] does not see it: the server refuses its old statements
+    await other.query('ALTER TABLE pgn_again ADD COLUMN m int');
+    await run(3);
+    expect(await run(3), before + 3, reason: 'each was sent again');
+    await other.query('DROP TABLE pgn_again');
+    one.close();
+    other.close();
+  });
+
   test('transactions', () async {
     int tx = await pool.begin();
     Future<Object?> pid(int transaction) async => (await pool.query(

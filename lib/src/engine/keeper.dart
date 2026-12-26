@@ -33,6 +33,7 @@ import 'package:dox_postgres_native/src/engine/hosts.dart';
 import 'package:dox_postgres_native/src/engine/login.dart';
 import 'package:dox_postgres_native/src/engine/share.dart';
 import 'package:dox_postgres_native/src/engine/ssl.dart';
+import 'package:dox_postgres_native/src/engine/statements.dart';
 import 'package:dox_postgres_native/src/exceptions.dart';
 import 'package:ffi/ffi.dart';
 
@@ -70,9 +71,10 @@ abstract final class Say {
   /// never ready. true: a query had no answer yet, so the server must stop it.
   static const int lost = 9;
 
-  /// slot, time of its last use, does it use TLS, state: a free connection goes
-  /// to the pool. The state is only for the next link. The link closed its loan
-  /// of the [Tls] object before.
+  /// slot, time of its last use, does it use TLS, state, new records for the
+  /// [StatementLog]: a free connection goes to the pool. The state is only for
+  /// the next link. Before it, the link closed its loan of the [Tls] object, and
+  /// it does not use the log any more.
   static const int give = 10;
 
   /// pool: it was idle for some time, so it takes no slot that gets free
@@ -119,7 +121,8 @@ abstract final class Say {
   static const int shut = 28;
 
   /// pool, slot, socket, address, ticket, bytes of [key], time of its start,
-  /// time of its last use, state: a connection that another link gave
+  /// time of its last use, state, address and length of the [StatementLog]: a
+  /// connection that another link gave
   static const int take = 29;
 
   /// pool, keep, spare: see `Seat`
@@ -427,7 +430,10 @@ final class _Slot {
   int last = 0;
 
   /// of a parked one, see [Say.give]
-  TransferableTypedData? state;
+  List<Object?>? state;
+
+  /// Lent like [tls].
+  final StatementLog statements = StatementLog();
 
   /// see [Say.grant]
   String get address => addresses[at - 1].address;
@@ -583,10 +589,11 @@ final class Keeper {
         int slot,
         int last,
         bool secure,
-        TransferableTypedData state,
+        List<Object?> state,
+        Uint8List fresh,
       ]:
         _Slot? known = _links[id]?.slots[slot];
-        if (known != null) _park(known, last, secure, state);
+        if (known != null) _park(known, last, secure, state, fresh);
       case [Say.key, int id, int slot, Uint8List key]:
         _links[id]?.slots[slot]?.key = key;
     }
@@ -798,6 +805,8 @@ final class Keeper {
         slot.born,
         slot.last,
         slot.state,
+        slot.statements.address,
+        slot.statements.length,
       ]);
       slot.state = null;
     } on Object {
@@ -827,9 +836,22 @@ final class Keeper {
     );
   }
 
-  void _park(_Slot slot, int last, bool secure, TransferableTypedData state) {
+  void _park(
+    _Slot slot,
+    int last,
+    bool secure,
+    List<Object?> state,
+    Uint8List fresh,
+  ) {
     _Pool pool = slot.pool;
     if (pool.closed) return _leave(slot);
+    try {
+      slot.statements.add(fresh);
+    } on Object {
+      // no memory: a new connection takes the place
+      _leave(slot);
+      return _balance(pool);
+    }
     _detach(slot);
     slot
       ..last = last
@@ -888,10 +910,11 @@ final class Keeper {
     _closeSocket(slot);
   }
 
-  /// Nobody else uses the [Tls] object and the socket now.
+  /// Nobody else uses the [Tls] object, the statements and the socket now.
   void _closeSocket(_Slot slot) {
     slot.tls?.close();
     slot.tls = null;
+    slot.statements.free();
     if (slot.fd < 0) return;
     c.closeSocket(slot.fd);
     slot.fd = -1;
