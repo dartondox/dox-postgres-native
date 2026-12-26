@@ -2,7 +2,14 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:ffi' show Int64Pointer;
-import 'dart:io' show TlsException;
+import 'dart:io'
+    show
+        Directory,
+        File,
+        FileSystemEntity,
+        FileSystemException,
+        Platform,
+        TlsException;
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -141,7 +148,10 @@ class PgNativePool {
   /// trust, like libpq `sslrootcert`. Eg. the CA bundle of AWS RDS, or the
   /// CA of a self-signed dev setup. With it, `verify-ca` and `verify-full`
   /// trust only the certificates in that file. Without it, they use the
-  /// Mozilla roots and the roots of the system. Then `verify-ca` also checks
+  /// Mozilla roots and the roots of the system. If the environment variable
+  /// `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, the certificates of that file
+  /// and of the files in those folders are in the place of the roots of the
+  /// system. Without [sslRootCert], `verify-ca` also checks
   /// the host name, because a public authority signs certificates for all
   /// names. `prefer` and `require` do not use the file. A file that is missing
   /// or has no valid certificate throws [PgException].

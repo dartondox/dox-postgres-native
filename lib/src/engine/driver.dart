@@ -42,6 +42,7 @@ final class PgDriver extends PoolDriver {
       return Ssl.trustFile(context, rootCert, _rootCert);
     }
     context.trustBundled();
+    if (_EnvRoots(Platform.environment).trust(context)) return;
     try {
       context.trustSystem();
     } on TlsException {
@@ -91,3 +92,54 @@ const PgDriver _driver = PgDriver();
 
 /// all Postgres work of this isolate
 final Engine _engine = Engine(_driver);
+
+/// The certificates that the environment gives, as OpenSSL reads them: the file
+/// of `SSL_CERT_FILE` and the files in the folders of `SSL_CERT_DIR`. They are
+/// in the place of the certificates of the system.
+final class _EnvRoots {
+  _EnvRoots(Map<String, String> environment)
+    : _file = environment['SSL_CERT_FILE'] ?? '',
+      _folders = environment['SSL_CERT_DIR'] ?? '';
+
+  final String _file;
+  final String _folders;
+
+  static final RegExp _block = RegExp(
+    '-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----',
+    dotAll: true,
+  );
+
+  /// False when the environment names no file and no folder. A file that can
+  /// not be read and a certificate that is bad are left out, the others count.
+  bool trust(TlsContext context) {
+    if (_file.isEmpty && _folders.isEmpty) return false;
+    if (_file.isNotEmpty) _trustFile(context, File(_file));
+    for (String folder in _folders.split(Platform.isWindows ? ';' : ':')) {
+      if (folder.isEmpty) continue;
+      try {
+        for (FileSystemEntity entry in Directory(folder).listSync()) {
+          if (entry is File) _trustFile(context, entry);
+        }
+      } on FileSystemException {
+        // no such folder
+      }
+    }
+    return true;
+  }
+
+  void _trustFile(TlsContext context, File file) {
+    String text;
+    try {
+      text = latin1.decode(file.readAsBytesSync());
+    } on FileSystemException {
+      return;
+    }
+    for (RegExpMatch block in _block.allMatches(text)) {
+      try {
+        context.trust(latin1.encode(block[0]!));
+      } on TlsException {
+        // only this certificate
+      }
+    }
+  }
+}

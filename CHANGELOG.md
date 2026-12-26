@@ -1,3 +1,7 @@
+## Unreleased
+
+- Fix: the driver reads the environment variables `SSL_CERT_FILE` and `SSL_CERT_DIR` again, as the versions before 3.3 did. Without `sslRootCert`, the driver trusts the Mozilla roots and the certificates of that file and of the files in those folders. They are in the place of the roots of the system. 3.3.0-alpha.1 did not read these variables.
+
 ## 3.3.0-alpha.1
 
 - The engine is now Dart. Before, it was a Rust library. The sockets are those of the `dox_io` package. The API does not change.
