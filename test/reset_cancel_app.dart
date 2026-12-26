@@ -27,8 +27,9 @@ Future<void> _serve(SendPort to) async {
       Uint8List b,
     ) {
       if (step == 0) return client.add(FakeServer.login);
-      // the query of the first connection has no answer
-      if (number > 0) client.add(FakeServer.done);
+      // The cancelled query has no answer. On a slow machine the cancel comes
+      // before the query goes out, and then the last query is on this one.
+      if (number > 0 || !resets) client.add(FakeServer.done);
     });
     ServerSocket front = await ServerSocket.bind('127.0.0.1', 0);
     bool isFirst = true;
