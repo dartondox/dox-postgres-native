@@ -1,13 +1,21 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
-import 'dart:ffi';
-import 'dart:isolate';
+import 'dart:developer' show Timeline;
+import 'dart:io' show InternetAddress;
+import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:dox_postgres_native/src/bindings.dart';
+import 'package:dox_io/libc.dart' as c;
+import 'package:dox_io/poller.dart';
+import 'package:dox_io/waker.dart';
+import 'package:dox_postgres_native/src/engine/login.dart';
 import 'package:dox_postgres_native/src/exceptions.dart';
 import 'package:dox_postgres_native/src/sql.dart';
+
+part 'engine/connection.dart';
+part 'engine/engine.dart';
+part 'engine/param_writer.dart';
 
 /// The rows of one query. Values are Dart types: `int`, `double`, `bool`,
 /// `String` (also for `numeric`, `uuid` and `time`), `DateTime` in UTC,
@@ -48,25 +56,17 @@ final class PgNativeRows extends PgNativeResult {
 class PgCancelToken {
   bool _cancelled = false;
 
-  /// the requests of this token that wait for their answer
-  final Set<int> _ids = <int>{};
-
   /// true after [cancel]
   bool get isCancelled => _cancelled;
 
   /// Cancels the queries of this token. Calling it again does nothing.
   void cancel() {
-    if (_cancelled) return;
     _cancelled = true;
-    for (int id in _ids) {
-      _Link.instance.cancel(id);
-    }
-    _ids.clear();
   }
 }
 
-/// A pool of Postgres connections, owned by Rust. The Postgres work of
-/// each isolate runs on its own thread, with no extra runtime thread.
+/// A pool of Postgres connections. The Postgres work of each isolate runs
+/// on its own thread, in Dart.
 ///
 /// ```
 /// PgNativePool pool = PgNativePool.open(
@@ -79,77 +79,43 @@ class PgCancelToken {
 /// );
 /// ```
 ///
-/// Connections open when they are needed. Isolates that open the same
-/// settings share one pool in Rust, so `maxConnections` is for the whole
-/// process. Or give [handle] to another isolate and use
-/// [PgNativePool.fromHandle] there.
+/// Connections open when they are needed. Each isolate has its own pool of
+/// `maxConnections`. In one isolate, the same settings share one pool.
 class PgNativePool {
-  PgNativePool.fromHandle(this.handle);
+  PgNativePool.fromHandle(this.handle) : _pool = _Engine.instance.find(handle);
 
-  /// the pool id in Rust. Works in every isolate of this process.
+  /// the pool id. It works only in the isolate that opened the pool.
   final int handle;
 
-  /// true after [close]. The Rust pool can stay open for other users of
+  /// null: the pool of [handle] is closed, or of another isolate
+  final _Pool? _pool;
+
+  /// true after [close]. The shared pool can stay open for other users of
   /// the same settings, so this object must refuse new work by itself.
   bool _closed = false;
 
-  Future<T> _send<T>(
-    int transaction,
-    int kind,
-    Uint8List sql,
-    List<Object?> values, [
-    PgCancelToken? token,
-  ]) {
-    if (_closed) {
-      return Future<T>.error(StateError('PgNativePool is closed'));
+  /// Why this pool takes no request now.
+  Object _refusal(PgCancelToken? token) {
+    if (_closed) return StateError('PgNativePool is closed');
+    if (token != null) {
+      return token.isCancelled
+          ? PgQueryCancelledException()
+          : UnsupportedError('dox_postgres_native: no cancel tokens yet');
     }
-    if (token != null && token.isCancelled) {
-      return Future<T>.error(PgQueryCancelledException());
-    }
-    return _Link.instance.send<T>(
-      handle,
-      transaction,
-      kind,
-      sql,
-      values,
-      token,
-    );
+    return _Engine.instance.owns(handle)
+        ? PgException('the pool is closed')
+        : UnsupportedError(
+            'dox_postgres_native: a pool of another isolate can not be used '
+            'yet, open one in this isolate',
+          );
   }
 
-  static bool? _available;
-  static String? _loadError;
-
-  /// true when the native library is loaded and works.
-  static bool get isAvailable => _available ??= _load();
+  /// true when the driver runs on this system.
+  static bool get isAvailable => c.isSupported;
 
   /// why [isAvailable] is false, or null.
-  static String? get loadError {
-    isAvailable;
-    return _loadError;
-  }
-
-  static bool _load() {
-    try {
-      int version = dpgVersion();
-      if (version != abiVersion) {
-        _loadError = 'native library ABI $version, expected $abiVersion';
-        return false;
-      }
-      int rc = dpgInit(NativeApi.initializeApiDLData);
-      if (rc != 0) {
-        _loadError = 'dpg_init failed ($rc)';
-        return false;
-      }
-      return true;
-    } catch (error) {
-      // the build hook found no library for this platform
-      _loadError =
-          'the native library is not in the build ($error). If `skip: true` '
-          'is set for dox_postgres_native under `hooks: user_defines:` in the '
-          "app's root pubspec.yaml, remove it.";
-      return false;
-    }
-  }
+  static String? get loadError =>
+      isAvailable ? null : 'no sockets for this system';
 
   /// Makes a pool of up to [maxConnections] connections. The same
   /// settings in another isolate give the same pool.
@@ -214,71 +180,48 @@ class PgNativePool {
         throw ArgumentError.value(e.value, e.key, 'Must be at least 1 ms');
       }
     }
-    // Rust knows disable, prefer and require. verify-ca and verify-full
-    // are require with the certificate check on.
-    String? mode = const <String, String>{
-      'disable': 'disable',
-      'prefer': 'prefer',
-      'require': 'require',
-      'verify-ca': 'require',
-      'verify-full': 'require',
-    }[sslMode];
-    if (mode == null) {
+    if (!const <String>{
+      'disable',
+      'prefer',
+      'require',
+      'verify-ca',
+      'verify-full',
+    }.contains(sslMode)) {
       throw ArgumentError.value(
         sslMode,
         'sslMode',
         'Must be disable, prefer, require, verify-ca or verify-full',
       );
     }
+    if (sslMode != 'disable') throw _notYet('TLS');
+    if (maxConnectionAge != null) throw _notYet('maxConnectionAge');
+    if (idleTimeout != null) throw _notYet('idleTimeout');
+    if (host.startsWith('/')) throw _notYet('a Unix socket');
     if (!isAvailable) {
       throw UnsupportedError(
-        'dox_postgres_native is not available: $_loadError',
+        'dox_postgres_native is not available: $loadError',
       );
     }
-    String config = <String>[
-      'host=${_quote(host)}',
-      'port=$port',
-      'user=${_quote(user)}',
-      'password=${_quote(password)}',
-      'dbname=${_quote(database)}',
-      // the session time zone, UTC by default
-      'options=${_quote('-c TimeZone=$timeZone')}',
-      // connect timeout in seconds
-      'connect_timeout=15',
-      'sslmode=$mode',
-      if (applicationName != null)
-        'application_name=${_quote(applicationName)}',
-    ].join(' ');
-    Uint8List bytes = utf8.encode(config);
-    Uint8List rootCert = utf8.encode(sslRootCert ?? '');
-    Uint8List error = Uint8List(1024);
-    int handle = dpgConnect(
-      bytes.address,
-      bytes.length,
-      maxConnections,
-      const <String, int>{'verify-full': 1, 'verify-ca': 2}[sslMode] ?? 0,
-      requestTimeout.inMilliseconds,
-      maxConnectionAge?.inMilliseconds ?? 0,
-      idleTimeout?.inMilliseconds ?? 0,
-      rootCert.address,
-      rootCert.length,
-      error.address,
-      error.length,
-    );
-    if (handle == -2) {
-      int end = error.indexOf(0);
-      throw PgException(
-        utf8.decode(
-          error.sublist(0, end < 0 ? null : end),
-          allowMalformed: true,
+    return PgNativePool.fromHandle(
+      _Engine.instance.open(
+        LoginConfig(
+          host: host,
+          port: port,
+          user: user,
+          password: password,
+          database: database,
+          // the session time zone, UTC by default
+          options: '-c TimeZone=$timeZone',
+          applicationName: applicationName,
         ),
-      );
-    }
-    if (handle <= 0) {
-      throw ArgumentError('dox_postgres_native: bad connection config');
-    }
-    return PgNativePool.fromHandle(handle);
+        maxConnections,
+        requestTimeout.inMicroseconds,
+      ),
+    );
   }
+
+  static UnsupportedError _notYet(String what) =>
+      UnsupportedError('dox_postgres_native: $what is not supported yet');
 
   /// Makes a pool from a url like
   /// `postgres://user:password@host:5432/database?sslmode=require`.
@@ -322,9 +265,6 @@ class PgNativePool {
     );
   }
 
-  static String _quote(String v) =>
-      "'${v.replaceAll(r'\', r'\\').replaceAll("'", r"\'")}'";
-
   /// Runs [sql] and returns its rows.
   ///
   /// [parameters] is a map for `@name` parameters, or a list for
@@ -345,21 +285,38 @@ class PgNativePool {
     Object? parameters,
     int transaction = 0,
     PgCancelToken? cancelToken,
-  }) => _query<PgNativeResult>(sql, parameters, transaction, cancelToken);
+  }) =>
+      _query<PgNativeResult>(sql, parameters, transaction, cancelToken, false);
 
-  /// [R] is [PgNativeRows]: each row is a [PgNativeRow], see
-  /// [_Link._onBatch].
+  /// [fast]: [R] is [PgNativeRows], and each row is a [PgNativeRow].
   Future<R> _query<R extends PgNativeResult>(
     String sql,
     Object? parameters,
     int transaction,
     PgCancelToken? cancelToken,
+    bool fast,
   ) {
     ParsedSql parsed = parameters is List
         ? ParsedSql.direct(sql)
         : ParsedSql.named(sql);
     List<Object?> values = parsed.bind(parameters);
-    return _send<R>(transaction, 0, parsed.sql, values, cancelToken);
+    _Pool? pool = _pool;
+    if (_closed || pool == null || cancelToken != null) {
+      return Future<R>.error(_refusal(cancelToken));
+    }
+    if (parsed.hasZero) {
+      return Future<R>.error(
+        PgException('dox_postgres_native: the sql has a zero byte'),
+      );
+    }
+    Completer<R> done = Completer<R>();
+    _Engine.instance.query(
+      pool,
+      _Request(_Request.isQuery, done, parsed, fast),
+      values,
+      transaction,
+    );
+    return done.future;
   }
 
   /// Runs [sql] and gives its rows in chunks of up to [chunkSize] rows.
@@ -384,55 +341,32 @@ class PgNativePool {
     int transaction = 0,
     int chunkSize = 1000,
     PgCancelToken? cancelToken,
-  }) => _stream<PgNativeResult>(
-    sql,
-    parameters,
-    transaction,
-    chunkSize,
-    cancelToken,
-    false,
-  );
-
-  Stream<R> _stream<R extends PgNativeResult>(
-    String sql,
-    Object? parameters,
-    int transaction,
-    int chunkSize,
-    PgCancelToken? cancelToken,
-    bool fast,
-  ) {
-    if (chunkSize < 1 || chunkSize > 0x7fffffff) {
-      throw ArgumentError.value(chunkSize, 'chunkSize', 'Must be at least 1');
-    }
-    ParsedSql parsed = parameters is List
-        ? ParsedSql.direct(sql)
-        : ParsedSql.named(sql);
-    List<Object?> values = parsed.bind(parameters);
-    return _RowStream<R>(
-      this,
-      transaction,
-      parsed.sql,
-      values,
-      chunkSize,
-      cancelToken,
-      fast,
-    ).controller.stream;
-  }
+  }) => throw _notYet('stream');
 
   /// Starts a transaction on one connection. Use its id as `transaction`
   /// of [query], then [commit] or [rollback] it.
-  Future<int> begin() => _send<int>(0, 1, _noSql, const <Object?>[]);
-
-  static final Uint8List _noSql = Uint8List(0);
+  Future<int> begin() => _control<int>(_Request.isBegin, 0);
 
   /// Commits the transaction and gives its connection back to the pool.
-  Future<void> commit(int transaction) => _end(transaction, 2);
+  Future<void> commit(int transaction) =>
+      _control<void>(_Request.isCommit, transaction);
 
   /// Rolls the transaction back and gives its connection back to the pool.
-  Future<void> rollback(int transaction) => _end(transaction, 3);
+  Future<void> rollback(int transaction) =>
+      _control<void>(_Request.isRollback, transaction);
 
-  Future<void> _end(int transaction, int kind) =>
-      _send<void>(transaction, kind, _noSql, const <Object?>[]);
+  Future<T> _control<T>(int kind, int transaction) {
+    _Pool? pool = _pool;
+    if (_closed || pool == null) return Future<T>.error(_refusal(null));
+    Completer<T> done = Completer<T>();
+    _Request request = _Request(kind, done, ParsedSql.none, false);
+    if (kind == _Request.isBegin) {
+      _Engine.instance.begin(pool, request);
+    } else {
+      _Engine.instance.end(request, transaction);
+    }
+    return done.future;
+  }
 
   /// Gives back this open of the pool. Isolates that open the same
   /// settings share one pool, and the last [close] closes it for all of
@@ -442,7 +376,8 @@ class PgNativePool {
   void close() {
     if (_closed) return;
     _closed = true;
-    dpgClose(handle);
+    _Pool? pool = _pool;
+    if (pool != null) _Engine.instance.close(pool);
   }
 }
 
@@ -462,7 +397,7 @@ extension PgNativePoolRows on PgNativePool {
     Object? parameters,
     int transaction = 0,
     PgCancelToken? cancelToken,
-  }) => _query<PgNativeRows>(sql, parameters, transaction, cancelToken);
+  }) => _query<PgNativeRows>(sql, parameters, transaction, cancelToken, true);
 
   /// Like [PgNativePool.stream], but each row is a [PgNativeRow], as in
   /// [queryRows].
@@ -472,656 +407,11 @@ extension PgNativePoolRows on PgNativePool {
     int transaction = 0,
     int chunkSize = 1000,
     PgCancelToken? cancelToken,
-  }) => _stream<PgNativeRows>(
-    sql,
-    parameters,
-    transaction,
-    chunkSize,
-    cancelToken,
-    true,
-  );
+  }) => throw PgNativePool._notYet('streamRows');
 }
 
-/// One stream of [PgNativePool.stream] or [PgNativePoolRows.streamRows].
-/// It asks Rust for the next chunk only when the listener is ready for
-/// it, so at most about two chunks are in memory: one with the listener,
-/// one on the way.
-class _RowStream<R extends PgNativeResult> {
-  _RowStream(
-    this._pool,
-    this._tx,
-    this._sql,
-    this._values,
-    this._chunk,
-    this._token,
-    this.fast,
-  ) {
-    controller = StreamController<R>(
-      onListen: _start,
-      onResume: _resume,
-      onCancel: _stop,
-    );
-  }
-
-  final PgNativePool _pool;
-  final int _tx;
-  final Uint8List _sql;
-  final List<Object?> _values;
-  final int _chunk;
-  final PgCancelToken? _token;
-
-  /// the rows are [PgNativeRow]s, not plain maps. Then [R] is
-  /// [PgNativeRows].
-  final bool fast;
-  late final StreamController<R> controller;
-
-  /// the request id in the link, -1 before the start
-  int _id = -1;
-
-  /// the stream is closed (Rust may still send its last record)
-  bool _done = false;
-
-  /// a chunk came while the listener was paused: ask on resume
-  bool _wantMore = false;
-
-  void _start() {
-    if (_pool._closed) return fail(StateError('PgNativePool is closed'));
-    if (_token?.isCancelled ?? false) return fail(PgQueryCancelledException());
-    try {
-      _id = _Link.instance.open(this, _pool.handle, _tx, _sql, _values, _chunk);
-    } catch (error, stack) {
-      fail(error, stack);
-      return;
-    }
-    _token?._ids.add(_id);
-  }
-
-  void _resume() {
-    if (!_wantMore || _done) return;
-    _wantMore = false;
-    _Link.instance.more(_id);
-  }
-
-  /// The listener is gone: stop the query. Rust frees the connection. In
-  /// a transaction it sends no CancelRequest (soft): the stream ends at
-  /// its next chunk, so a late cancel can not stop the next query.
-  void _stop() {
-    if (_done || _id < 0) return;
-    _done = true;
-    _Link.instance.cancel(_id, soft: true);
-  }
-
-  /// A chunk from Rust, more come.
-  void chunk(R r) {
-    if (_done) return;
-    controller.add(r);
-    if (controller.isPaused) {
-      _wantMore = true;
-    } else {
-      _Link.instance.more(_id);
-    }
-  }
-
-  /// The last chunk from Rust.
-  void end(R r) {
-    if (_done) return;
-    _done = true;
-    if (r.rows.isNotEmpty) controller.add(r);
-    controller.close();
-  }
-
-  void fail(Object error, [StackTrace? stack]) {
-    if (_done) return;
-    _done = true;
-    controller.addError(error, stack);
-    controller.close();
-  }
-}
-
-/// The link of this isolate to Rust: one link in Rust (its sockets), and
-/// one buffer for the requests that go out in the next microtask.
-class _Link {
-  _Link._() {
-    _port = RawReceivePort(_onMessage, 'dox_postgres_native');
-    _port.keepIsolateAlive = false;
-    _link = dpgOpen(_port.sendPort.nativePort);
-    if (_link == 0) {
-      throw StateError('dox_postgres_native: can not open the native link');
-    }
-  }
-
-  static final _Link instance = _Link._();
-
-  late final RawReceivePort _port;
-
-  /// the link in Rust
-  late final int _link;
-
-  /// the results, written by Rust
-  Uint8List _in = Uint8List(1 << 16);
-
-  /// The waiting requests: a `Completer`, or a [_RowStream]. The id of a
-  /// request is its slot here. Rust answers each id once (a stream: its
-  /// chunks, then one last record), so a slot is free again after that.
-  final List<Object?> _pending = <Object?>[];
-
-  /// the sql of each waiting request, to find the columns it had before
-  final List<Uint8List> _sqls = <Uint8List>[];
-
-  /// the cancel token of each waiting request, or null
-  final List<PgCancelToken?> _tokens = <PgCancelToken?>[];
-  final List<int> _free = <int>[];
-  int _waiting = 0;
-
-  /// where the record of a request with a cancel token starts in [_out],
-  /// until the next flush. A cancel before the flush marks it there.
-  final Map<int, int> _unsent = <int, int>{};
-
-  Uint8List _out = Uint8List(1 << 14);
-  late ByteData _outData = ByteData.sublistView(_out);
-  int _len = 0;
-  bool _flushQueued = false;
-
-  Future<T> send<T>(
-    int pool,
-    int tx,
-    int kind,
-    Uint8List sql,
-    List<Object?> values,
-    PgCancelToken? token,
-  ) {
-    Completer<T> done = Completer<T>();
-    int id = _add(done, pool, tx, kind, sql, values, token != null, 0);
-    if (token != null) {
-      token._ids.add(id);
-      _tokens[id] = token;
-    }
-    return done.future;
-  }
-
-  /// Starts stream [s]. Gives back its request id.
-  int open(
-    _RowStream<PgNativeResult> s,
-    int pool,
-    int tx,
-    Uint8List sql,
-    List<Object?> values,
-    int chunk,
-  ) {
-    int id = _add(s, pool, tx, 4, sql, values, true, chunk);
-    _tokens[id] = s._token;
-    return id;
-  }
-
-  int _add(
-    Object slot,
-    int pool,
-    int tx,
-    int kind,
-    Uint8List sql,
-    List<Object?> values,
-    bool solo,
-    int chunk,
-  ) {
-    int id = _free.isEmpty ? _pending.length : _free.last;
-    int start = _len;
-    // encode first: a bad value throws before anything is queued
-    _write(id, pool, tx, kind, solo ? 1 : 0, sql, values, chunk);
-    if (solo) _unsent[id] = start;
-    if (id == _pending.length) {
-      _pending.add(slot);
-      _sqls.add(sql);
-      _tokens.add(null);
-    } else {
-      _free.removeLast();
-      _pending[id] = slot;
-      _sqls[id] = sql;
-    }
-    if (_waiting++ == 0) _port.keepIsolateAlive = true;
-    _queueFlush();
-    return id;
-  }
-
-  void _queueFlush() {
-    if (!_flushQueued) {
-      _flushQueued = true;
-      scheduleMicrotask(_flush);
-    }
-  }
-
-  /// Cancels request [id]. Not sent yet: it is marked, and Rust does not
-  /// run it. Else a cancel record goes to Rust. [soft]: see
-  /// [_RowStream._stop].
-  void cancel(int id, {bool soft = false}) {
-    int? start = _unsent.remove(id);
-    if (start != null) {
-      _out[start + 25] |= 2;
-      return;
-    }
-    _write(
-      id,
-      0,
-      0,
-      5,
-      soft ? 4 : 0,
-      PgNativePool._noSql,
-      const <Object?>[],
-      0,
-    );
-    _queueFlush();
-  }
-
-  /// Asks Rust for the next chunk of stream [id].
-  void more(int id) {
-    _write(id, 0, 0, 6, 0, PgNativePool._noSql, const <Object?>[], 0);
-    _queueFlush();
-  }
-
-  /// Frees the slot of request [id].
-  void _release(int id) {
-    _pending[id] = null;
-    _sqls[id] = PgNativePool._noSql;
-    PgCancelToken? token = _tokens[id];
-    if (token != null) {
-      token._ids.remove(id);
-      _tokens[id] = null;
-    }
-    _free.add(id);
-    _waiting--;
-  }
-
-  void _ensure(int extra) {
-    int need = _len + extra;
-    if (need <= _out.length) return;
-    int size = _out.length * 2;
-    while (size < need) {
-      size *= 2;
-    }
-    _out = Uint8List(size)..setRange(0, _len, _out);
-    _outData = ByteData.sublistView(_out);
-  }
-
-  void _bytes(List<int> b) {
-    _ensure(b.length);
-    _out.setRange(_len, _len + b.length, b);
-    _len += b.length;
-  }
-
-  void _write(
-    int id,
-    int pool,
-    int tx,
-    int kind,
-    int flags,
-    Uint8List sql,
-    List<Object?> values,
-    int chunk,
-  ) {
-    int start = _len;
-    _ensure(32);
-    ByteData d = _outData;
-    d.setUint64(start, id, Endian.little);
-    d.setUint64(start + 8, pool, Endian.little);
-    d.setUint64(start + 16, tx, Endian.little);
-    d.setUint8(start + 24, kind);
-    d.setUint8(start + 25, flags);
-    d.setUint16(start + 26, values.length, Endian.little);
-    d.setUint32(start + 28, sql.length, Endian.little);
-    _len += 32;
-    _bytes(sql);
-    try {
-      for (Object? v in values) {
-        _ensure(9);
-        int at = _len;
-        _len += 9;
-        int oid = 0;
-        if (v == null) {
-          _outData.setInt32(at + 5, -1, Endian.little);
-        } else {
-          if (v is Uint8List) {
-            oid = 17; // bytea, binary: the bytes as they are
-            _bytes(v);
-          } else {
-            _text(v, false);
-          }
-          _outData.setInt32(at + 5, _len - at - 9, Endian.little);
-        }
-        _outData.setUint32(at, oid, Endian.little);
-        _outData.setUint8(at + 4, oid == 17 ? 1 : 0);
-      }
-      if (kind == 4) {
-        _ensure(4);
-        _outData.setUint32(_len, chunk, Endian.little);
-        _len += 4;
-      }
-    } catch (_) {
-      _len = start; // a bad value: nothing of this request is sent
-      rethrow;
-    }
-  }
-
-  /// Writes [v] in the Postgres text format. [inArray]: as an item of an
-  /// array literal, so strings get double quotes.
-  void _text(Object? v, bool inArray) {
-    if (v is String) {
-      if (inArray) return _quoted(v);
-      _bytes(utf8.encode(v));
-    } else if (v is int) {
-      _digits(v);
-    } else if (v is double) {
-      // NaN, Infinity and 1e+21 are all valid float text
-      _bytes(v.toString().codeUnits);
-    } else if (v is bool) {
-      _bytes(v ? _true : _false);
-    } else if (v is DateTime) {
-      // ponytail: years before 1 AD are not supported
-      String text = v.toUtc().toIso8601String();
-      _bytes(inArray ? '"$text"'.codeUnits : text.codeUnits);
-    } else if (v is Duration) {
-      _digits(v.inMicroseconds);
-      _bytes(' microseconds'.codeUnits);
-    } else if (v is Map) {
-      if (inArray) return _quoted(json.encode(v));
-      // one pass to UTF-8, with no String between
-      _bytes(_jsonOut.convert(v));
-    } else if (v is List && v is! Uint8List) {
-      _ensure(1);
-      _out[_len++] = 0x7b; // {
-      for (int i = 0; i < v.length; i++) {
-        if (i > 0) _bytes(const <int>[0x2c]); // ,
-        Object? item = v[i];
-        if (item == null) {
-          _bytes(_null);
-        } else {
-          _text(item, true);
-        }
-      }
-      _bytes(const <int>[0x7d]); // }
-    } else {
-      throw ArgumentError.value(
-        v,
-        'parameters',
-        'dox_postgres_native can not send a ${v.runtimeType}',
-      );
-    }
-  }
-
-  /// [v] in double quotes, with `\` before `"` and `\`: an array item.
-  void _quoted(String v) {
-    _bytes(
-      utf8.encode('"${v.replaceAll(r'\', r'\\').replaceAll('"', r'\"')}"'),
-    );
-  }
-
-  static final Uint8List _true = Uint8List.fromList('TRUE'.codeUnits);
-  static final Uint8List _false = Uint8List.fromList('FALSE'.codeUnits);
-  static final Uint8List _null = Uint8List.fromList('NULL'.codeUnits);
-  static final JsonUtf8Encoder _jsonOut = JsonUtf8Encoder();
-
-  /// Writes [v] as decimal text, without a String in between.
-  void _digits(int v) {
-    // the minus of the smallest int64 can not be flipped
-    if (v == -0x8000000000000000) return _bytes('$v'.codeUnits);
-    _ensure(20);
-    Uint8List o = _out;
-    int at = _len;
-    if (v < 0) {
-      o[at++] = 0x2d; // -
-      v = -v;
-    }
-    int n = 1;
-    for (int t = v; t >= 10; t ~/= 10) {
-      n++;
-    }
-    for (int i = at + n - 1; i >= at; i--) {
-      o[i] = 0x30 + v % 10;
-      v ~/= 10;
-    }
-    _len = at + n;
-  }
-
-  void _flush() {
-    _flushQueued = false;
-    if (_len == 0) return;
-    // some results are ready at once (eg. an error): read them soon
-    if (dpgSubmit(_link, _out.address, _len) != 0) scheduleMicrotask(_run);
-    _len = 0;
-    _unsent.clear();
-    if (_out.length > 1 << 20) {
-      _out = Uint8List(1 << 14); // do not keep a big buffer forever
-      _outData = ByteData.sublistView(_out);
-    }
-  }
-
-  // ---- results from Rust ----
-
-  /// From Rust: `[1]` when there are results to read, empty to check
-  /// that the isolate is alive.
-  void _onMessage(Object? message) {
-    if ((message as Uint8List).isNotEmpty) _run();
-  }
-
-  /// Reads the results that are there. Never waits.
-  void _run() {
-    int n = dpgRun(_link, _in.address, _in.length);
-    // -n: the results need n bytes. Rust keeps them for the next call.
-    while (n < 0) {
-      int size = _in.length * 2;
-      while (size < -n) {
-        size *= 2;
-      }
-      _in = Uint8List(size);
-      n = dpgRun(_link, _in.address, _in.length);
-    }
-    // a view, no copy: _onBatch reads all it needs before it returns
-    if (n > 0) _onBatch(Uint8List.sublistView(_in, 0, n));
-    if (_in.length > 1 << 20) _in = Uint8List(1 << 16);
-  }
-
-  void _onBatch(Uint8List b) {
-    ByteData d = ByteData.sublistView(b);
-    int p = 0;
-    while (p + 13 <= b.length) {
-      int id = d.getUint64(p, Endian.little);
-      int status = d.getUint8(p + 8);
-      int len = d.getUint32(p + 9, Endian.little);
-      int at = p + 13;
-      p = at + len;
-      Object? slot = id < _pending.length ? _pending[id] : null;
-      if (slot == null) continue;
-      Uint8List sql = _sqls[id];
-      if (slot is _RowStream<PgNativeResult>) {
-        _onStream(slot, id, status, b, d, at, p, sql);
-        continue;
-      }
-      Completer<Object?> done = slot as Completer<Object?>;
-      _release(id);
-      // one bad record fails its own request, not the rest of the batch
-      try {
-        switch (status) {
-          case 0:
-            // queryRows() waits for a PgNativeRows
-            done.complete(
-              _rows(b, d, at, sql, done is Completer<PgNativeRows>),
-            );
-          case 1:
-            done.completeError(PgServerException.fromFields(_fields(b, d, at)));
-          case 2:
-            done.completeError(
-              PgException(
-                utf8.decode(
-                  Uint8List.sublistView(b, at, p),
-                  allowMalformed: true,
-                ),
-              ),
-            );
-          case 5:
-            done.completeError(PgQueryCancelledException());
-          default:
-            done.complete(d.getUint64(at, Endian.little));
-        }
-      } catch (error, stack) {
-        done.completeError(
-          PgException('dox_postgres_native: can not read the result: $error'),
-          stack,
-        );
-      }
-    }
-    if (_waiting == 0) _port.keepIsolateAlive = false;
-  }
-
-  /// A record for stream [s]: status 4 is a chunk (more come), any other
-  /// ends it.
-  void _onStream(
-    _RowStream<PgNativeResult> s,
-    int id,
-    int status,
-    Uint8List b,
-    ByteData d,
-    int at,
-    int end,
-    Uint8List sql,
-  ) {
-    if (status != 4) _release(id);
-    try {
-      switch (status) {
-        case 4:
-          s.chunk(_rows(b, d, at, sql, s.fast));
-        case 0:
-          s.end(_rows(b, d, at, sql, s.fast));
-        case 1:
-          s.fail(PgServerException.fromFields(_fields(b, d, at)));
-        case 5:
-          s.fail(PgQueryCancelledException());
-        default:
-          s.fail(
-            PgException(
-              utf8.decode(
-                Uint8List.sublistView(b, at, end),
-                allowMalformed: true,
-              ),
-            ),
-          );
-      }
-    } catch (error, stack) {
-      s.fail(
-        PgException('dox_postgres_native: can not read the result: $error'),
-        stack,
-      );
-      // stop the query; its last record frees the slot
-      if (status == 4) cancel(id);
-    }
-  }
-
-  static Map<int, String> _fields(Uint8List b, ByteData d, int at) {
-    int count = b[at++];
-    Map<int, String> fields = <int, String>{};
-    for (int i = 0; i < count; i++) {
-      int len = d.getUint32(at + 1, Endian.little);
-      // a bad byte must not hide the real error behind a FormatException
-      fields[b[at]] = const Utf8Decoder(allowMalformed: true)
-          .convert(b, at + 5, at + 5 + len);
-      at += 5 + len;
-    }
-    return fields;
-  }
-
-  /// the columns of the last result of each sql (the `Uint8List` of
-  /// [ParsedSql], one per sql text). The same query gives the same columns,
-  /// so most results skip the decode. The same name strings also keep
-  /// their hash code for the row maps, and the rows of [PgNativeRows]
-  /// share its column index. It goes away with its sql.
-  static final Expando<_Columns> _columns = Expando<_Columns>();
-
-  /// [fast]: a [PgNativeRows] with a [PgNativeRow] for each row, and no
-  /// plain map is made.
-  static PgNativeResult _rows(
-    Uint8List b,
-    ByteData d,
-    int at,
-    Uint8List sql,
-    bool fast,
-  ) {
-    int count = d.getUint16(at, Endian.little);
-    int start = at;
-    at += 2;
-    for (int c = 0; c < count; c++) {
-      at += 6 + d.getUint16(at + 4, Endian.little);
-    }
-    _Columns? known = _columns[sql];
-    // the bytes are checked: the columns change after eg. ALTER TABLE
-    if (known == null || !_same(known.head, b, start, at)) {
-      List<String> names = List<String>.filled(count, '');
-      List<int> oids = List<int>.filled(count, 0);
-      int p = start + 2;
-      for (int c = 0; c < count; c++) {
-        oids[c] = d.getUint32(p, Endian.little);
-        int len = d.getUint16(p + 4, Endian.little);
-        names[c] = utf8.decoder.convert(b, p + 6, p + 6 + len);
-        p += 6 + len;
-      }
-      known = _columns[sql] = _Columns(
-        Uint8List.fromList(Uint8List.sublistView(b, start, at)),
-        List<String>.unmodifiable(names), // shared by results
-        oids,
-      );
-    }
-    List<String> names = known.names;
-    List<int> oids = known.oids;
-    int rowCount = d.getUint32(at, Endian.little);
-    at += 4;
-    if (!fast) {
-      // plain maps in a list of a fixed length, as before
-      List<Map<String, dynamic>> rows = List<Map<String, dynamic>>.filled(
-        rowCount,
-        const <String, dynamic>{},
-      );
-      for (int r = 0; r < rowCount; r++) {
-        Map<String, dynamic> row = rows[r] = <String, dynamic>{};
-        for (int c = 0; c < count; c++) {
-          int len = d.getInt32(at, Endian.little);
-          at += 4;
-          if (len < 0) {
-            row[names[c]] = null;
-            continue;
-          }
-          row[names[c]] = _decode(oids[c], b, d, at, len);
-          at += len;
-        }
-      }
-      return PgNativeResult(names, rows);
-    }
-    // read once: no cost per row when no name repeats
-    List<int> hidden = known.hidden;
-    List<PgNativeRow> rows = <PgNativeRow>[];
-    for (int r = 0; r < rowCount; r++) {
-      List<Object?> values = List<Object?>.filled(count, null);
-      for (int c = 0; c < count; c++) {
-        int len = d.getInt32(at, Endian.little);
-        at += 4;
-        if (len < 0) continue; // null
-        values[c] = _decode(oids[c], b, d, at, len);
-        at += len;
-      }
-      if (hidden.isNotEmpty) {
-        for (int c in hidden) {
-          values[c] = null;
-        }
-      }
-      rows.add(PgNativeRow._(known, values));
-    }
-    return PgNativeRows._(names, rows);
-  }
-
-  /// true when [b] from [start] to [end] has the bytes of [head]
-  static bool _same(Uint8List head, Uint8List b, int start, int end) {
-    if (head.length != end - start) return false;
-    for (int i = 0; i < head.length; i++) {
-      if (head[i] != b[start + i]) return false;
-    }
-    return true;
-  }
-
+/// The Dart values of the binary values of a row.
+abstract final class _Values {
   static const int _y2kMicros = 946684800000000;
   static const int _dayMicros = 86400000000;
   static const int _infinity = 0x7fffffffffffffff;
@@ -1325,7 +615,7 @@ class _Link {
   }
 }
 
-/// The columns of one result: the bytes they came in, names and type oids.
+/// The columns of one result: the message they came in, names and type oids.
 class _Columns {
   _Columns(this.head, this.names, this.oids)
     : index = _indexOf(names),
@@ -1334,6 +624,12 @@ class _Columns {
   final Uint8List head;
   final List<String> names;
   final List<int> oids;
+
+  /// per column: how [_Conn] checks the length of a value, see
+  /// [_ValueCheck.sizeOf]
+  late final List<int> sizes = <int>[
+    for (int oid in oids) _ValueCheck.sizeOf(oid),
+  ];
 
   /// column name to the place of its value in a row, in the order of the
   /// columns. Shared by all rows of this sql, so it never changes.
@@ -1706,7 +1002,7 @@ final class _IndexKeys implements Iterator<String> {
 /// Decodes one binary value of type [oid] like a result row does. For
 /// tests.
 Object? decodeValue(int oid, Uint8List bytes) =>
-    _Link._decode(oid, bytes, ByteData.sublistView(bytes), 0, bytes.length);
+    _Values._decode(oid, bytes, ByteData.sublistView(bytes), 0, bytes.length);
 
 /// For tests only (not exported by the package): the values that a row of a
 /// result keeps.
