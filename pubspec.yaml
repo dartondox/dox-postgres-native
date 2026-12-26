@@ -1,5 +1,5 @@
 name: dox_postgres_native
-description: Fast native Postgres client for Dart, the default Postgres driver of the Dox ORM. Rust owns the connections, your code stays in Dart.
+description: Fast Postgres client in pure Dart, on the sockets of dox_io. The default Postgres driver of the Dox ORM, with a pool that isolates share.
 version: 3.2.5
 repository: https://github.com/dartondox/dox-postgres-native
 homepage: https://dartondox.dev
@@ -8,13 +8,12 @@ environment:
   sdk: ^3.13.0
 
 dependencies:
-  code_assets: ^2.1.0
   crypto: ^3.0.7
   dox_io: ^0.0.1-dev.4
   ffi: ^2.2.0
-  hooks: ^2.2.0
   saslprep: ^1.1.0
 
 dev_dependencies:
+  covfuzz: 0.1.1
   lints: ^6.1.0
   test: ^1.33.0
