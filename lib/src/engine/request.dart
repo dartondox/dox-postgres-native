@@ -161,6 +161,8 @@ final class _Solo extends _Request {
     } else if (_pool.queue.remove(this)) {
       fail(PgQueryCancelledException());
       _pool.settle();
+      // it can be the last one: the next free slot is for others
+      if (_pool.tight) _pool.release();
     }
   }
 

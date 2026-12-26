@@ -260,6 +260,9 @@ void main() {
     await waiting;
     child.kill(priority: Isolate.immediate);
     await settle(app, 0);
+    // and no new one comes for the cancelled request
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    expect(await count(app), 0);
     expect((await pool.query('SELECT 1 AS n')).rows.single['n'], 1);
     pool.close();
     await settle(app, 0);
