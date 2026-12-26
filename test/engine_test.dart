@@ -256,19 +256,137 @@ void main() {
   });
 
   test('what is not there yet says so', () async {
-    expect(
-      () => PgNativePool.open(user: 'u', database: 'd', sslMode: 'require'),
-      throwsUnsupportedError,
-    );
-    expect(() => pool.stream('SELECT 1'), throwsUnsupportedError);
-    await expectLater(
-      pool.query('SELECT 1', cancelToken: PgCancelToken()),
-      throwsUnsupportedError,
-    );
     await expectLater(
       PgNativePool.fromHandle(1).query('SELECT 1'),
       throwsUnsupportedError,
     );
+  });
+
+  test('a password that SASLprep changes', () async {
+    // the server normalizes it: no soft hyphen, 'IX' and 'a'
+    const String user = 'engine_test_prep';
+    const String secret = '\u2168\u00ad\u00aa\u00a0é';
+    PgNativePool as(String password) => PgNativePool.open(
+      host: host,
+      port: port,
+      user: user,
+      password: password,
+      database: 'postgres',
+    );
+    await pool.query('DROP ROLE IF EXISTS $user');
+    await pool.query("CREATE ROLE $user LOGIN PASSWORD '$secret'");
+    // a bidi text that SASLprep forbids stays as it is
+    for (String password in <String>[secret, 'IXa é', 'a\u0627']) {
+      if (password.startsWith('a')) {
+        await pool.query("ALTER ROLE $user PASSWORD '$password'");
+      }
+      PgNativePool prep = as(password);
+      expect((await prep.query('SELECT 1 AS n')).rows.single['n'], 1);
+      prep.close();
+    }
+    PgNativePool wrong = as('IXb é');
+    Object? e = await failure(wrong.query('SELECT 1'));
+    expect((e as PgServerException).code, '28P01');
+    wrong.close();
+    await pool.query('DROP ROLE $user');
+  });
+
+  test('a Unix socket, also for the cancel', () async {
+    // a real server behind it: the bytes go on to its TCP port
+    Directory dir = await Directory('/tmp').createTemp('dpg');
+    ServerSocket server = await ServerSocket.bind(
+      InternetAddress(
+        '${dir.path}/.s.PGSQL.77',
+        type: InternetAddressType.unix,
+      ),
+      0,
+    );
+    int clients = 0;
+    server.listen((Socket client) async {
+      clients++;
+      Socket real = await Socket.connect(host, port);
+      real.listen(client.add, onDone: client.destroy, onError: (_) {});
+      client.listen(real.add, onDone: real.destroy, onError: (_) {});
+    });
+    PgNativePool unix(String folder) => PgNativePool.open(
+      host: folder,
+      port: 77,
+      user: 'postgres',
+      password: 'postgres',
+      database: 'postgres',
+      maxConnections: 1,
+      // like libpq: no TLS on a Unix socket
+      sslMode: 'require',
+    );
+    PgNativePool local = unix(dir.path);
+    expect((await local.query('SELECT 7 AS n')).rows.single['n'], 7);
+    PgCancelToken token = PgCancelToken();
+    Future<Object?> slow = failure(
+      local.query('SELECT pg_sleep(20)', cancelToken: token),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    token.cancel();
+    expect(await slow, isA<PgQueryCancelledException>());
+    expect((await local.query('SELECT 8 AS n')).rows.single['n'], 8);
+    expect(clients, greaterThan(1));
+    local.close();
+    await server.close();
+    for (String folder in <String>['${dir.path}/no', '/${'x' * 200}']) {
+      PgNativePool none = unix(folder);
+      expect(
+        '${await failure(none.query('SELECT 1'))}',
+        contains('error connecting to server at "$folder"'),
+      );
+      none.close();
+    }
+    await dir.delete(recursive: true);
+  }, testOn: '!windows');
+
+  test('a port that is none', () {
+    expect(() => open(at: 70000), throwsArgumentError);
+  });
+
+  test('many tokens and streams on 2 connections', () async {
+    Future<Object?> one(int i) async {
+      if (i % 3 == 0) {
+        return <Object?>[
+          await for (PgNativeRows r in pool.streamRows(
+            r'SELECT g, $1::int AS n FROM generate_series(1, 25) g',
+            parameters: <int>[i],
+            chunkSize: 10,
+          ))
+            for (PgNativeRow row in r.rows) row['n'],
+        ];
+      }
+      PgCancelToken? token = i % 3 == 1 ? PgCancelToken() : null;
+      Future<PgNativeResult> run = pool.query(
+        r'SELECT $1::int AS n',
+        parameters: <int>[i],
+        cancelToken: token,
+      );
+      return (await run).rows.single['n'];
+    }
+
+    List<Object?> all = await Future.wait(<Future<Object?>>[
+      for (int i = 0; i < 300; i++) one(i),
+    ]).timeout(const Duration(seconds: 20));
+    for (int i = 0; i < all.length; i++) {
+      expect(all[i], i % 3 == 0 ? List<int>.filled(25, i) : i);
+    }
+  });
+
+  test('a value a stream can not read ends it, the next one works', () async {
+    Object? e = await failure(
+      pool
+          .stream(
+            "SELECT CASE WHEN g = 15 THEN '294276-12-31'::timestamp "
+            "ELSE '2024-01-01' END AS t FROM generate_series(1, 100) g",
+            chunkSize: 10,
+          )
+          .toList(),
+    );
+    expect('$e', contains('can not read the result'));
+    expect((await pool.query('SELECT 1 AS n')).rows.single['n'], 1);
   });
 
   test('messages in pieces, and values of a bad length', () async {
