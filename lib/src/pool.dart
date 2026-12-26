@@ -95,6 +95,9 @@ class PgCancelToken {
 /// settings share one pool: `maxConnections` is the limit of the process.
 class PgNativePool {
   /// The pool with the [handle] of a pool of this isolate or another one.
+  ///
+  /// It works also after the isolate that opened the pool ended without a
+  /// [close]. Only then can another isolate close the pool.
   PgNativePool.fromHandle(this.handle);
 
   /// The pool id. Send it to another isolate, and use it there with
@@ -405,9 +408,12 @@ class PgNativePool {
 
   /// Gives back this open of the pool. Isolates that open the same
   /// settings share one pool, and the last [close] closes it for all of
-  /// them. Running queries finish. Call it once per [PgNativePool.open], in
-  /// the isolate that opened the pool: a pool from [PgNativePool.fromHandle],
-  /// or a copy that was sent to another isolate, closes only itself.
+  /// them. Running queries finish. Call it once per
+  /// [PgNativePool.open], in the isolate that opened the pool.
+  ///
+  /// While that isolate lives, a pool from [PgNativePool.fromHandle], or a copy
+  /// in another isolate, closes only itself. When it ended without a [close],
+  /// the pool stays open, and any isolate that has the [handle] can close it.
   void close() {
     if (_closed) return;
     _closed = true;
