@@ -15,7 +15,9 @@ final class PgDriver extends PoolDriver {
 
   /// Throws [PgException] when [settings] can not work: there is no TLS
   /// library, or `rootCert` is a bad file.
-  static void check(PgSettings settings) {
+  @override
+  void check(PoolSettings settings) {
+    settings as PgSettings;
     if (settings.sslMode == 'disable') return;
     try {
       Tls.ensureLibrary();
@@ -52,7 +54,32 @@ final class PgDriver extends PoolDriver {
       CancelRequest.send(job.address, job.settings.port, job.key);
 
   @override
+  PoolConnection connection(Pool pool, int slot, int? born, int last) =>
+      _Conn(pool, slot, born, last);
+
+  @override
+  PoolRequest relay(
+    Asker asker,
+    int kind,
+    Uint8List statement,
+    Uint8List? binary,
+    Uint8List? tail,
+  ) => _Relay(asker, kind, ParsedSql.bytes(statement))
+    ..binary = binary
+    ..tail = tail;
+
+  @override
+  PoolRequest rollback() =>
+      _Request(PoolRequest.isRollback, null, ParsedSql.none, false);
+
+  @override
   PgException error(String text) => PgException(text);
+
+  @override
+  PgException cancelled() => PgQueryCancelledException();
 }
 
 const PgDriver _driver = PgDriver();
+
+/// all Postgres work of this isolate
+final Engine _engine = Engine(_driver);

@@ -32,7 +32,8 @@ dart test --concurrency=1
 
 - Set `DB_HOST` and `DB_PORT` to use a different server.
 - The TLS tests start their own Postgres with TLS. They need `docker` and `openssl`. Without these, the TLS tests are skipped.
-- `test/bad_server_test.dart`, `test/decode_test.dart`, `test/sql_test.dart` and `test/share_test.dart` need no database.
+- `test/bad_server_test.dart`, `test/decode_test.dart` and `test/sql_test.dart` need no database.
+- The code of the pool is in the package `dox_io` (`package:dox_io/pool.dart`). Its tests are there, in `test/pool/`.
 
 CI runs the tests on Linux for each push and each pull request. For a pull request, CI also runs them on macOS and Windows.
 

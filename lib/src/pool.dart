@@ -2,17 +2,14 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:developer' show Timeline;
-import 'dart:ffi' show Int64, Int64Pointer, NativePort, Pointer, nullptr;
+import 'dart:ffi' show Int64Pointer;
 import 'dart:io' show TlsException;
-import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dox_io/libc.dart' as c;
-import 'package:dox_io/poller.dart';
 import 'package:dox_io/pool.dart';
 import 'package:dox_io/tls.dart';
-import 'package:dox_io/waker.dart';
 import 'package:dox_postgres_native/src/engine/cancel.dart';
 import 'package:dox_postgres_native/src/engine/login.dart';
 import 'package:dox_postgres_native/src/engine/settings.dart';
@@ -21,10 +18,8 @@ import 'package:dox_postgres_native/src/sql.dart';
 
 part 'engine/connection.dart';
 part 'engine/driver.dart';
-part 'engine/engine.dart';
-part 'engine/link.dart';
 part 'engine/param_writer.dart';
-part 'engine/peers.dart';
+part 'engine/relay.dart';
 part 'engine/request.dart';
 
 /// The rows of one query. Values are Dart types: `int`, `double`, `bool`,
@@ -101,16 +96,16 @@ class PgCancelToken {
 /// settings share one pool: `maxConnections` is the limit of the process.
 class PgNativePool {
   /// The pool with the [handle] of a pool of this isolate or another one.
-  PgNativePool.fromHandle(this.handle) : _found = _Engine.instance.find(handle);
+  PgNativePool.fromHandle(this.handle) : _found = _engine.find(handle);
 
   /// The pool id. Send it to another isolate, and use it there with
   /// [PgNativePool.fromHandle].
   final int handle;
 
-  _Pool _found;
+  Pool _found;
 
-  _Pool get _pool {
-    _Pool? same = _found.same;
+  Pool get _pool {
+    Pool? same = _found.same;
     return same == null ? _found : _found = same;
   }
 
@@ -213,7 +208,7 @@ class PgNativePool {
       );
     }
     return PgNativePool.fromHandle(
-      _Engine.instance.open(
+      _engine.open(
         PgSettings(
           LoginConfig(
             host: host,
@@ -321,16 +316,13 @@ class PgNativePool {
       return Future<R>.error(_refusal());
     }
     if (parsed.hasZero) return Future<R>.error(_zeroByte());
-    _Pool pool = _pool;
+    Pool pool = _pool;
     Completer<R> done = Completer<R>();
-    _Engine.instance.query(
-      pool,
-      cancelToken == null
-          ? _Request(_Request.isQuery, done, parsed, fast)
-          : _Solo(done, parsed, fast, pool, cancelToken, null, 0),
-      values,
-      transaction,
-    );
+    _Request request = cancelToken == null
+        ? _Request(PoolRequest.isQuery, done, parsed, fast)
+        : _Solo(done, parsed, fast, pool, cancelToken, null, 0);
+    request.binary = _Request.binaryOf(values);
+    _engine.query(pool, request, values, transaction);
     return done.future;
   }
 
@@ -395,24 +387,24 @@ class PgNativePool {
 
   /// Starts a transaction on one connection. Use its id as `transaction`
   /// of [query], then [commit] or [rollback] it.
-  Future<int> begin() => _control<int>(_Request.isBegin, 0);
+  Future<int> begin() => _control<int>(PoolRequest.isBegin, 0);
 
   /// Commits the transaction and gives its connection back to the pool.
   Future<void> commit(int transaction) =>
-      _control<void>(_Request.isCommit, transaction);
+      _control<void>(PoolRequest.isCommit, transaction);
 
   /// Rolls the transaction back and gives its connection back to the pool.
   Future<void> rollback(int transaction) =>
-      _control<void>(_Request.isRollback, transaction);
+      _control<void>(PoolRequest.isRollback, transaction);
 
   Future<T> _control<T>(int kind, int transaction) {
     if (_closed) return Future<T>.error(_refusal());
     Completer<T> done = Completer<T>();
     _Request request = _Request(kind, done, ParsedSql.none, false);
-    if (kind == _Request.isBegin) {
-      _Engine.instance.begin(_pool, request);
+    if (kind == PoolRequest.isBegin) {
+      _engine.begin(_pool, request);
     } else {
-      _Engine.instance.finish(_pool, request, transaction);
+      _engine.finish(_pool, request, transaction);
     }
     return done.future;
   }
@@ -425,7 +417,7 @@ class PgNativePool {
   void close() {
     if (_closed) return;
     _closed = true;
-    _Engine.instance.close(handle, _pool);
+    _engine.close(handle, _pool);
   }
 }
 
@@ -1108,8 +1100,8 @@ List<Object?> debugRowValues(Map<String, dynamic> row) =>
 /// For tests only (not exported by the package): the request and transaction
 /// timeout of the pool [handle].
 void debugSetTimeout(int handle, Duration timeout) =>
-    _Engine.instance.find(handle).timeout = timeout.inMicroseconds;
+    _engine.find(handle).timeout = timeout.inMicroseconds;
 
 /// For tests only (not exported by the package): how many messages this
 /// isolate sent to the keeper of the pools.
-int get debugKeeperMessages => _Engine.instance.link.sent;
+int get debugKeeperMessages => _engine.sent;

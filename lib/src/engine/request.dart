@@ -1,15 +1,8 @@
 part of '../pool.dart';
 
 /// One request, from the call of the app to its answer.
-base class _Request {
-  _Request(this.kind, this.done, this.sql, this.fast);
-
-  static const int isQuery = 0;
-  static const int isBegin = 1;
-  static const int isCommit = 2;
-  static const int isRollback = 3;
-
-  final int kind;
+base class _Request extends PoolRequest {
+  _Request(super.kind, this.done, this.sql, this.fast);
 
   /// null: nobody waits for it
   final Completer<Object?>? done;
@@ -18,25 +11,8 @@ base class _Request {
   /// the rows are [PgNativeRow]s, not plain maps
   final bool fast;
 
-  /// when it came
-  int at = 0;
-
-  /// the next request on the same connection
-  _Request? next;
-
-  /// The formats and values of its Bind message: for a request that waits, and
-  /// for the second try when it has no [values].
-  Uint8List? tail;
-
   /// For the second try: its values, when nobody can change them.
   List<Object?>? values;
-
-  /// Per parameter 1 for `bytea`, else 0. Null when all are 0, as in most
-  /// queries.
-  Uint8List? binary;
-
-  /// a begin: the id of its transaction
-  int tx = 0;
 
   /// its statement, null for the unnamed one
   _Stmt? stmt;
@@ -51,12 +27,9 @@ base class _Request {
   _Columns? columns;
   List<PgNativeRow>? rows;
   List<Map<String, dynamic>>? maps;
-  Object? error;
-  StackTrace? stack;
 
-  /// of a transaction
-  bool get isEnd => kind == isCommit || kind == isRollback;
-
+  /// For [binary]: per parameter 1 for `bytea`, else 0. Null when all are 0, as
+  /// in most queries.
   static Uint8List? binaryOf(List<Object?> values) {
     Uint8List? binary;
     for (int i = 0; i < values.length; i++) {
@@ -67,25 +40,83 @@ base class _Request {
     return binary;
   }
 
-  /// Fails it before it was counted.
-  void refuse(Object error) => done?.completeError(error);
+  @override
+  Uint8List get statement => sql.sql;
 
-  void fail(Object error, [StackTrace? stack]) {
-    done?.completeError(error, stack);
-    _Engine.instance.less();
+  static final _ParamWriter _scratch = _ParamWriter();
+
+  /// Its [tail] has the formats and values of its Bind message.
+  @override
+  void encode(List<Object?> values) {
+    _scratch.reset();
+    _scratch._tail(values, binary);
+    tail = _scratch.out.sublist(0, _scratch.len);
   }
 
+  @override
+  void refuse(Object error) => done?.completeError(error);
+
+  @override
+  void fail(Object error, [StackTrace? stack]) {
+    done?.completeError(error, stack);
+    _engine.less();
+  }
+
+  @override
   void complete() {
-    if (kind == isBegin) {
+    if (kind == PoolRequest.isBegin) {
       done?.complete(tx);
-    } else if (kind != isQuery) {
+    } else if (kind != PoolRequest.isQuery) {
       done?.complete(null);
     } else {
       PgNativeResult? result = _result();
       if (result == null) return fail(_noResult());
       done?.complete(result);
     }
-    _Engine.instance.less();
+    _engine.less();
+  }
+
+  /// See [_Relay]: the RowDescription, the rows, the ErrorResponse, and the text
+  /// of another error.
+  @override
+  void answered(List<Object?> answer) {
+    if (answer case [
+      Uint8List? head,
+      Uint8List rows,
+      Uint8List? failure,
+      String? error,
+    ]) {
+      return _read(head, rows, failure, error);
+    }
+    fail(_driver.unreadable('a bad answer of another isolate'));
+  }
+
+  void _read(
+    Uint8List? head,
+    Uint8List rows,
+    Uint8List? failure,
+    String? error,
+  ) {
+    if (error != null) return fail(PgException(error));
+    try {
+      if (failure != null) {
+        return fail(_Conn._serverError(failure, 0, failure.length));
+      }
+      if (head != null) columns = _Columns.of(sql.sql, head, 0, head.length);
+      ByteData data = ByteData.sublistView(rows);
+      int at = 0;
+      while (at < rows.length) {
+        int next = _Conn._endOf(data, at, rows.length);
+        if (next < 0) _driver.badMessage();
+        _Conn._row(this, rows, data, at + 5, next);
+        at = next;
+      }
+    } on Broken catch (e) {
+      return fail(e.error);
+    } on Object catch (e, stack) {
+      return fail(_driver.unreadable(e), stack);
+    }
+    complete();
   }
 
   /// Its rows. Null when the server sent no columns.
@@ -107,16 +138,16 @@ base class _Request {
 /// A stream reads from a portal: Execute has a row limit and Flush comes after
 /// it, not Sync. The next Execute goes only when the listener is ready, so the
 /// server never runs far ahead. After the last row or an error, a Sync ends it.
-final class _Solo extends _Request {
+final class _Solo extends _Request with StopRequest {
   _Solo(
     Completer<Object?>? done,
     ParsedSql sql,
     bool fast,
-    this._pool,
+    this.pool,
     this._token,
     this._stream,
     this.chunk,
-  ) : super(_Request.isQuery, done, sql, fast);
+  ) : super(PoolRequest.isQuery, done, sql, fast);
 
   /// the server works on it
   static const int running = 0;
@@ -127,7 +158,12 @@ final class _Solo extends _Request {
   /// a stream: the Sync is on the way
   static const int syncing = 2;
 
-  _Pool _pool;
+  @override
+  Pool pool;
+
+  @override
+  bool get alone => true;
+
   final PgCancelToken? _token;
 
   /// null: a query
@@ -137,43 +173,23 @@ final class _Solo extends _Request {
   final int chunk;
   int phase = running;
 
-  /// where it runs or waits. Null while it waits in the queue of the pool.
-  _Conn? conn;
-  bool cancelled = false;
-
-  /// Cancelled with no CancelRequest: the listener of a stream in a transaction
-  /// left. The stream ends at its next chunk, so a late cancel can not stop the
-  /// next query of the transaction.
-  bool quiet = false;
-
   /// The listener has rows already: it is never sent again.
   bool given = false;
 
   bool get isRunning => phase == running;
   bool get isSyncing => phase == syncing;
 
-  bool get wantsCancel => cancelled && !quiet && isRunning;
+  @override
+  bool get wantsCancel => super.wantsCancel && isRunning;
 
-  /// It counts from now on. Its end calls [_leave].
+  /// Its end calls [_leave].
+  @override
   void enter() => _token?._requests.add(this);
 
   void _leave() => _token?._requests.remove(this);
 
-  /// [soft]: the listener of the stream left, see [quiet].
-  void cancel({bool soft = false}) {
-    _Conn? conn = this.conn;
-    if (conn != null) {
-      conn.cancel(this, soft);
-    } else if (_pool.queue.remove(this)) {
-      fail(PgQueryCancelledException());
-      _pool.settle();
-      // it can be the last one: the next free slot is for others
-      if (_pool.tight) _pool.release();
-    }
-  }
-
   /// The listener is ready for the next chunk.
-  void more() => conn?.more(this);
+  void more() => (conn as _Conn?)?.more(this);
 
   /// The server stopped after a chunk.
   void suspend() {
@@ -184,7 +200,7 @@ final class _Solo extends _Request {
     given = true;
     phase = suspended;
     // the listener has the chunk: the timeout counts again from now
-    at = _Engine.instance.now;
+    at = _engine.now;
     _stream!.chunk(result);
   }
 
@@ -212,7 +228,7 @@ final class _Solo extends _Request {
     if (result == null) return fail(_Request._noResult());
     _leave();
     stream.end(result);
-    _Engine.instance.less();
+    _engine.less();
   }
 }
 
@@ -261,7 +277,7 @@ final class _RowStream<R extends PgNativeResult> {
       return fail(_pool._refusal());
     }
     if (_sql.hasZero) return fail(PgNativePool._zeroByte());
-    _Pool pool = _pool._pool;
+    Pool pool = _pool._pool;
     _Solo request = _request = _Solo(
       null,
       _sql,
@@ -272,7 +288,8 @@ final class _RowStream<R extends PgNativeResult> {
       _chunk,
     );
     try {
-      _Engine.instance.query(pool, request, _values, _tx);
+      request.binary = _Request.binaryOf(_values);
+      _engine.query(pool, request, _values, _tx);
     } on Object catch (error, stack) {
       fail(error, stack);
     }
