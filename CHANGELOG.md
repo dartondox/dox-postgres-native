@@ -18,6 +18,7 @@
 - Changed: the driver does not read the environment variable `SSL_CERT_FILE`. Use `sslRootCert`.
 - Changed: a SCRAM login with more than 1,000,000 rounds is refused. The rounds come from the server, and they block the isolate.
 - Changed: a value with a wrong length for its type fails its query with a `PgException` (`can not read the result`). The connection and the other queries continue.
+- Changed: while the isolate that opened a pool lives, a `close` in another isolate does not close the shared pool. Before, it gave back the open of the first isolate. After the first isolate ended, a `close` in another isolate closes the pool.
 - New dependencies: `dox_io`, `saslprep` and `ffi`. `code_assets` and `hooks` are not dependencies now.
 - New: fuzz targets in Dart for the code that reads bytes from the server (`fuzz/`). They replace the `cargo fuzz` targets. CI runs them when `lib/` or `fuzz/` changes.
 - A release has no libraries in the GitHub release now. CI runs the tests on Linux, macOS and Windows.
