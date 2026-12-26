@@ -530,6 +530,37 @@ void main() {
     await settle(app, 0);
   });
 
+  test('a transaction whose isolate is dead fails at once', () async {
+    String app = 'dpg_owner_$pid';
+    PgNativePool pool = openPool(app, 1);
+    ReceivePort fromOwner = ReceivePort();
+    Isolate owner = await Isolate.spawn(_owner, <Object>[
+      pool.handle,
+      fromOwner.sendPort,
+    ]);
+    int tx = await fromOwner.first as int;
+    expect(
+      (await pool.query('SELECT 1 AS n', transaction: tx)).rows.single['n'],
+      1,
+    );
+    Future<void> running = expectLater(
+      pool.query('SELECT pg_sleep(0.5)', transaction: tx),
+      throwsA(isA<PgException>()),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    owner.kill(priority: Isolate.immediate);
+    await running.timeout(const Duration(seconds: 2));
+    await expectLater(
+      pool.query('SELECT 1', transaction: tx),
+      throwsA(isA<PgException>()),
+    ).timeout(const Duration(seconds: 2));
+    // its connection is free for others
+    int next = await pool.begin().timeout(const Duration(seconds: 3));
+    await pool.rollback(next);
+    pool.close();
+    await settle(app, 0);
+  });
+
   test('a killed query still counts', () async {
     String app = 'dpg_slow_$pid';
     PgNativePool pool = openPool(app, 3);
@@ -736,4 +767,10 @@ void _sleeper(List<Object> args) {
     pool.query('SELECT pg_sleep(1)').ignore();
   }
   (args[1] as SendPort).send(0);
+}
+
+Future<void> _owner(List<Object> args) async {
+  int tx = await PgNativePool.fromHandle(args[0] as int).begin();
+  (args[1] as SendPort).send(tx);
+  await ReceivePort().first; // never comes
 }

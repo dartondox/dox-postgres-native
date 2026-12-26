@@ -53,8 +53,9 @@ final class _Peers {
     peer.waiting.clear();
   }
 
-  /// There is no isolate with [tag], or it ended. The keeper closed its
-  /// connections, so the server rolled its transactions back.
+  /// There is no isolate with [tag], or it ended. The keeper ended its
+  /// connections: the server rolls its transactions back, after the statement
+  /// that runs there.
   void left(int tag) {
     _peers.remove(tag);
     for (int key in _open.keys.toList()) {
