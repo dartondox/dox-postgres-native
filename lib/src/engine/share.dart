@@ -53,12 +53,39 @@ class Shares {
   /// The one that got a slot last is the last one.
   final Queue<Seat> seats = Queue<Seat>();
 
-  /// The seat for the next free slot, or null.
-  Seat? next() {
+  /// The fair share of one link: [max] by the links that have a slot or want
+  /// one, at least 1.
+  int get share => math.max(1, max ~/ math.max(1, _active));
+
+  int get _active {
+    int count = 0;
     for (Seat seat in seats) {
-      if (seat.ready && seat.wanted > 0) return seat;
+      if (seat.held > 0 || seat.wanted > 0) count++;
     }
-    return null;
+    return count;
+  }
+
+  /// It needs a slot of another link when none is free. Else its own
+  /// connections get free and take its requests.
+  static bool _waits(Seat seat, int share) =>
+      seat.ready && seat.wanted > 0 && (seat.held < share || seat.stuck);
+
+  /// The seat for the next free slot, or null: first one that waits, then one
+  /// that has a request for it, then one that is busy.
+  Seat? next() {
+    int share = this.share;
+    Seat? wants;
+    Seat? busy;
+    for (Seat seat in seats) {
+      if (!seat.ready) continue;
+      if (_waits(seat, share)) return seat;
+      if (seat.wanted > 0) {
+        wants ??= seat;
+      } else if (seat.greedy) {
+        busy ??= seat;
+      }
+    }
+    return wants ?? busy;
   }
 
   /// [seat] got a slot.
@@ -72,21 +99,47 @@ class Shares {
 
   /// Sets the limits, after all free slots are given: a link that waits now
   /// needs one of another link. Gives the seats whose limits changed.
+  ///
+  /// - Another link waits: one less than now, and not more than the share. At
+  ///   least 1, or 0 when there are fewer slots than links: then they go round.
+  ///   So a link with all its share in transactions still gets one more.
+  /// - Another link is greedy with less than its share: the share.
+  /// - Else no limit.
+  ///
+  /// The share is only a limit against links that are busy. While another link
+  /// wants more, the connections that nobody uses are for all, see
+  /// [Seat.spare].
   List<Seat> limit() {
-    int active = 0;
+    int active = _active;
+    int share = this.share;
     int waiting = 0;
+    int greedy = 0;
+    int hungry = 0;
     for (Seat seat in seats) {
-      if (seat.held > 0 || seat.wanted > 0) active++;
-      if (seat.ready && seat.wanted > 0) waiting++;
+      if (_waits(seat, share)) waiting++;
+      if (!seat.greedy) continue;
+      greedy++;
+      if (seat.held < share) hungry++;
     }
     List<Seat> changed = <Seat>[];
     for (Seat seat in seats) {
+      bool waits = _waits(seat, share);
+      bool othersWait = waiting > (waits ? 1 : 0);
+      bool othersGreedy = greedy > (seat.greedy ? 1 : 0);
+      bool othersHungry = hungry > (seat.greedy && seat.held < share ? 1 : 0);
       int keep = Seat.noLimit;
-      if (waiting > (seat.ready && seat.wanted > 0 ? 1 : 0)) {
-        keep = math.max(seat.held - 1, max < active ? 0 : 1);
+      if (othersWait) {
+        keep = max < active
+            ? math.max(0, seat.held - 1)
+            : math.max(1, math.min(share, seat.held - 1));
+      } else if (othersHungry) {
+        keep = share;
       }
-      if (keep == seat.keep) continue;
-      seat.keep = keep;
+      bool spare = !waits && !seat.greedy && (othersWait || othersGreedy);
+      if (keep == seat.keep && spare == seat.spare) continue;
+      seat
+        ..keep = keep
+        ..spare = spare;
       changed.add(seat);
     }
     return changed;
