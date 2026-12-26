@@ -1,6 +1,6 @@
 ## Unreleased
 
-- Fix: the driver reads the environment variable `SSL_CERT_FILE` again, as the versions before 3.3 did. Without `sslRootCert`, the driver trusts the certificates in that file in the place of the certificates of the system. 3.3.0-alpha.1 did not read it.
+- Fix: the driver reads the environment variables `SSL_CERT_FILE` and `SSL_CERT_DIR` again, as the versions before 3.3 did. Without `sslRootCert`, the driver trusts the Mozilla roots and the certificates of that file and of the files in those folders. They are in the place of the roots of the system. 3.3.0-alpha.1 did not read these variables.
 
 ## 3.3.0-alpha.1
 
@@ -19,6 +19,7 @@
 - Changed: the driver looks up a host name again after a connection ends because of `maxConnectionAge`, and after a connect that failed. Thus it follows a DNS change after a failover. If the lookup fails, the driver uses the last good addresses.
 - Changed: if a host has more than one address, each address gets a part of the connect time.
 - New: TCP keepalive is on for the connections. The first probe goes after 60 s with no data, then one probe each 10 s. After 6 probes with no answer, the connection ends. Unix sockets have no keepalive.
+- Changed: the driver does not read the environment variable `SSL_CERT_FILE`. Use `sslRootCert`.
 - Changed: a SCRAM login with more than 1,000,000 rounds is refused. The rounds come from the server, and they block the isolate.
 - Changed: a value with a wrong length for its type fails its query with a `PgException` (`can not read the result`). The connection and the other queries continue.
 - Changed: while the isolate that opened a pool lives, a `close` in another isolate does not close the shared pool. Before, it gave back the open of the first isolate. After the first isolate ended, a `close` in another isolate closes the pool.

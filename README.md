@@ -177,7 +177,7 @@ try {
 - `verify-full`: TLS, and the certificate and the host name are checked.
 
 `verify-ca` and `verify-full` use the Mozilla roots and the roots of the system.
-If the environment variable `SSL_CERT_FILE` is set, the driver uses the certificates in that file in the place of the roots of the system.
+If the environment variable `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, the driver uses the certificates of that file and of the files in those folders in the place of the roots of the system.
 Your database may use a private CA, eg. AWS RDS, Google Cloud SQL, Azure, or a self-signed dev setup.
 Then give the CA file with `sslRootCert` (or `sslrootcert` in the url):
 

@@ -106,6 +106,25 @@ void main() {
         await run(<String, String>{'SSL_CERT_FILE': '/no/such/file.pem'}),
         contains('UnknownIssuer'),
       );
+      // a bad certificate in the file does not drop the good one
+      Directory folder = Directory.systemTemp.createTempSync('dox_pg_roots');
+      addTearDown(() => folder.deleteSync(recursive: true));
+      String begin = '-----BEGIN CERTIFICATE-----';
+      String end = '-----END CERTIFICATE-----';
+      File both = File('${folder.path}/both.pem')
+        ..writeAsStringSync(
+          '$begin\nAAAA\n$end\n${File(ca).readAsStringSync()}',
+        );
+      expect(await run(<String, String>{'SSL_CERT_FILE': both.path}), 'true');
+      // the files of the folders of SSL_CERT_DIR
+      String separator = Platform.isWindows ? ';' : ':';
+      expect(
+        await run(<String, String>{
+          'SSL_CERT_FILE': '',
+          'SSL_CERT_DIR': '/no/such/folder$separator${folder.path}',
+        }),
+        'true',
+      );
     }, timeout: const Timeout(Duration(minutes: 3)));
 
     test('verify-ca checks the chain, not the host name', () async {
