@@ -179,11 +179,10 @@ final class _Conn extends PoolConnection with _Params {
 
   // ---- streams and cancels ----
 
-  void more(_Solo request) {
+  @override
+  void more(covariant _Solo request) {
     if (request.phase != _Solo.suspended) return;
-    request
-      ..phase = _Solo.running
-      ..at = Timeline.now;
+    request.phase = _Solo.running;
     _execute(request.chunk);
     engine.touch(this);
   }

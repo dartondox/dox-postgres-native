@@ -50,8 +50,10 @@ final class PgDriver extends PoolDriver {
   }
 
   @override
-  Future<void> stop(StopJob job) =>
-      CancelRequest.send(job.address, job.settings.port, job.key);
+  Future<Stopped> stop(StopJob job) async {
+    await CancelRequest.send(job.address, job.settings.port, job.key);
+    return Stopped.maybe;
+  }
 
   @override
   PoolConnection connection(Pool pool, int slot, int? born, int last) =>
@@ -64,9 +66,14 @@ final class PgDriver extends PoolDriver {
     Uint8List statement,
     Uint8List? binary,
     Uint8List? tail,
-  ) => _Relay(asker, kind, ParsedSql.bytes(statement))
-    ..binary = binary
-    ..tail = tail;
+    List<Object?> extra,
+  ) {
+    // see [_Solo.extra]
+    int? chunk = extra.isEmpty ? null : extra[0]! as int;
+    return _Relay(asker, kind, ParsedSql.bytes(statement), chunk)
+      ..binary = binary
+      ..tail = tail;
+  }
 
   @override
   PoolRequest rollback() =>

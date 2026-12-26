@@ -7,6 +7,7 @@
   - 1 isolate, 10 database connections: approximately 10% more.
   - 2 isolates, 10 database connections: approximately 5% more.
   - 2 isolates, 256 database connections: approximately 19% more.
+- New: streams and cancel tokens work in a transaction that another isolate started. Before, they threw a `PgException`.
 - Changed: `sslMode: verify-ca` without `sslRootCert` now also checks the host name, as `verify-full` does. With the public certificate authorities, a check without the name is not safe. With `sslRootCert`, `verify-ca` checks only the chain, as before.
 - Changed: when an isolate is killed, the driver cancels its query on the server after 100 ms at most. Before, the query ran to its end. Thus a long write of a killed isolate is rolled back.
 - Changed: an isolate that runs long synchronous code keeps its idle connections until it returns to its event loop.

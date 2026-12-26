@@ -285,7 +285,7 @@ void main() {
       two.close();
     });
 
-    test('a token in a transaction of another isolate is refused', () async {
+    test('a stream and a token in a transaction of another isolate', () async {
       PgNativePool two = openPool('${app}_xtx');
       ReceivePort fromChild = ReceivePort();
       StreamIterator<Object?> msgs = StreamIterator<Object?>(fromChild);
@@ -294,25 +294,62 @@ void main() {
       SendPort toChild = msgs.current as SendPort;
       await msgs.moveNext();
       int tx = msgs.current as int;
-      Matcher refused = throwsA(
-        isA<PgException>().having(
-          (PgException e) => e.message,
-          'message',
-          contains('works only in the isolate that started the transaction'),
-        ),
+      const String numbers =
+          r'SELECT i, now() AS t FROM generate_series(1, $1::int) i';
+      List<int> sizes = <int>[];
+      await for (PgNativeResult chunk in two.stream(
+        numbers,
+        parameters: <Object?>[10],
+        transaction: tx,
+        chunkSize: 4,
+      )) {
+        expect(chunk.columns, <String>['i', 't']);
+        expect(chunk.rows.first['t'], isA<DateTime>());
+        sizes.add(chunk.rows.length);
+      }
+      expect(sizes, <int>[4, 4, 2]);
+      // the listener leaves, and is slow before that
+      int chunks = 0;
+      await for (PgNativeRows chunk in two.streamRows(
+        numbers,
+        parameters: <Object?>[1000000],
+        transaction: tx,
+        chunkSize: 100,
+      )) {
+        expect(chunk.rows.first['i'], 1 + 100 * chunks);
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+        if (++chunks == 5) break;
+      }
+      // a query with a token that nobody cancels
+      expect(
+        (await two.query(
+          'SELECT 1 AS n',
+          transaction: tx,
+          cancelToken: PgCancelToken(),
+        )).rows.single['n'],
+        1,
       );
-      await expectLater(
-        two.query('SELECT 1', transaction: tx, cancelToken: PgCancelToken()),
-        refused,
+      PgCancelToken token = PgCancelToken();
+      Stopwatch time = Stopwatch()..start();
+      Future<PgNativeResult> slow = two.query(
+        'SELECT pg_sleep(10)',
+        transaction: tx,
+        cancelToken: token,
       );
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      token.cancel();
+      await expectLater(slow, cancelled);
+      expect(time.elapsedMilliseconds, lessThan(5000));
+      // the error of the server comes back too
       await expectLater(
         two.stream('SELECT 1', transaction: tx).toList(),
-        refused,
-      );
-      // a plain query still works there
-      expect(
-        (await two.query('SELECT 1 AS n', transaction: tx)).rows.single['n'],
-        1,
+        throwsA(
+          isA<PgServerException>().having(
+            (PgServerException e) => e.code,
+            'code',
+            '25P02',
+          ),
+        ),
       );
       toChild.send('end');
       await msgs.moveNext();

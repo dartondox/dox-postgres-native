@@ -102,7 +102,7 @@ try {
 - A query with a token gets a connection for itself, so the cancel can not stop another query. In a transaction, it is not pipelined: it waits for the queries before it, and the ones after it wait for it.
 - In a transaction, a cancelled query is an error, so Postgres aborts the transaction. Roll it back.
 - One token can stop many queries. Use it in the isolate that made it.
-- A transaction started in another isolate does not take a query with a token. It throws a `PgException`.
+- A token also works in a transaction that another isolate started.
 - The CancelRequest goes in plain text on a new connection, like libpq before Postgres 17.
 
 ## Faster rows
@@ -141,7 +141,7 @@ await for (PgNativeResult chunk in pool.stream(
 - `cancelToken` stops it too. Then the stream fails with `PgQueryCancelledException`.
 - An error (eg. a `PgServerException`) comes as a stream error, then the stream ends. A plan that is out of date after an `ALTER TABLE` is prepared again and sent once more, like `query`, when no chunk came yet.
 - It holds one connection until it ends. A paused listener that waits longer than `requestTimeout` fails the stream with a timeout.
-- It works in a transaction (`transaction: tx`). Other queries of that transaction wait until the stream ends. The stream works only in the isolate that started the transaction.
+- It works in a transaction (`transaction: tx`). Other queries of that transaction wait until the stream ends. The transaction can be of another isolate. Then each chunk goes through that isolate.
 
 ## Parameter values
 

@@ -98,10 +98,16 @@ base class _Request extends PoolRequest {
     String? error,
   ) {
     if (error != null) return fail(PgException(error));
+    if (failure != null) {
+      return fail(_Conn._serverError(failure, 0, failure.length));
+    }
+    Object? bad = _decode(head, rows);
+    bad == null ? complete() : fail(bad);
+  }
+
+  /// Reads the messages with the columns and the rows. Gives an error, or null.
+  Object? _decode(Uint8List? head, Uint8List rows) {
     try {
-      if (failure != null) {
-        return fail(_Conn._serverError(failure, 0, failure.length));
-      }
       if (head != null) columns = _Columns.of(sql.sql, head, 0, head.length);
       ByteData data = ByteData.sublistView(rows);
       int at = 0;
@@ -111,12 +117,12 @@ base class _Request extends PoolRequest {
         _Conn._row(this, rows, data, at + 5, next);
         at = next;
       }
+      return null;
     } on Broken catch (e) {
-      return fail(e.error);
-    } on Object catch (e, stack) {
-      return fail(_driver.unreadable(e), stack);
+      return e.error;
+    } on Object catch (e) {
+      return _driver.unreadable(e);
     }
-    complete();
   }
 
   /// Its rows. Null when the server sent no columns.
@@ -138,7 +144,7 @@ base class _Request extends PoolRequest {
 /// A stream reads from a portal: Execute has a row limit and Flush comes after
 /// it, not Sync. The next Execute goes only when the listener is ready, so the
 /// server never runs far ahead. After the last row or an error, a Sync ends it.
-final class _Solo extends _Request with StopRequest {
+base class _Solo extends _Request with StopRequest {
   _Solo(
     Completer<Object?>? done,
     ParsedSql sql,
@@ -148,6 +154,11 @@ final class _Solo extends _Request with StopRequest {
     this._stream,
     this.chunk,
   ) : super(PoolRequest.isQuery, done, sql, fast);
+
+  _Solo._relayed(int kind, ParsedSql sql, this.chunk)
+    : _token = null,
+      _stream = null,
+      super(kind, null, sql, false);
 
   /// the server works on it
   static const int running = 0;
@@ -159,10 +170,13 @@ final class _Solo extends _Request with StopRequest {
   static const int syncing = 2;
 
   @override
-  Pool pool;
+  late Pool pool;
 
   @override
   bool get alone => true;
+
+  @override
+  List<Object?> get extra => <Object?>[chunk];
 
   final PgCancelToken? _token;
 
@@ -188,9 +202,6 @@ final class _Solo extends _Request with StopRequest {
 
   void _leave() => _token?._requests.remove(this);
 
-  /// The listener is ready for the next chunk.
-  void more() => (conn as _Conn?)?.more(this);
-
   /// The server stopped after a chunk.
   void suspend() {
     PgNativeResult? result = _result();
@@ -202,6 +213,28 @@ final class _Solo extends _Request with StopRequest {
     // the listener has the chunk: the timeout counts again from now
     at = _engine.now;
     _stream!.chunk(result);
+  }
+
+  /// See [_Relay.suspend].
+  @override
+  void part(List<Object?> part) {
+    if (cancelled) return;
+    if (part case [Uint8List? head, Uint8List rows]) {
+      Object? bad = _decode(head, rows);
+      if (bad == null) return suspend();
+      // the other isolate ends the request
+      _stream!.fail(bad);
+      cancel();
+    }
+  }
+
+  @override
+  void answered(List<Object?> answer) {
+    // the other isolate stopped it, as in [_Conn._finish]
+    if (cancelled && (answer[2] != null || answer[3] != null || chunk > 0)) {
+      return fail(PgQueryCancelledException());
+    }
+    super.answered(answer);
   }
 
   @override

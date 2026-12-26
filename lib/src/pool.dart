@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
-import 'dart:developer' show Timeline;
 import 'dart:ffi' show Int64Pointer;
 import 'dart:io' show TlsException;
 import 'dart:math';
@@ -343,8 +342,7 @@ class PgNativePool {
   /// [PgServerException]) come as a stream error, then the stream ends.
   ///
   /// It holds one connection until it ends. In a [transaction], other
-  /// queries of the same transaction wait until the stream ends, and the
-  /// stream works only in the isolate that started the transaction.
+  /// queries of the same transaction wait until the stream ends.
   Stream<PgNativeResult> stream(
     String sql, {
     Object? parameters,
