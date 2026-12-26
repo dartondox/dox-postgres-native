@@ -3,6 +3,7 @@ import 'dart:developer' show Timeline;
 import 'dart:ffi' show NativePort;
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dox_postgres_native/dox_postgres_native.dart';
@@ -454,6 +455,185 @@ void main() {
     await clients.cancel();
   });
 
+  test('a transaction of this isolate in another isolate group', () async {
+    String app = 'dpg_xgroup_$pid';
+    PgNativePool pool = openPool(app, 2);
+    await pool.query('DROP TABLE IF EXISTS pgn_xgroup');
+    await pool.query('CREATE TABLE pgn_xgroup (id int PRIMARY KEY, t date)');
+    int tx = await pool.begin();
+    DateTime day = DateTime.utc(2024, 2, 29);
+    const String insert = r'INSERT INTO pgn_xgroup VALUES ($1, $2)';
+    const String select = r'SELECT id, t FROM pgn_xgroup WHERE id >= $1';
+    // both statements are prepared here, so the server says no columns there
+    await pool.query(insert, parameters: <Object?>[1, day], transaction: tx);
+    await pool.query(select, parameters: <Object?>[1], transaction: tx);
+    ReceivePort answers = ReceivePort();
+    await spawnGroup(
+      '''
+      PgNativePool p = PgNativePool.fromHandle(m[1] as int);
+      int tx = m[2] as int;
+      DateTime day = DateTime.utc(2024, 3, 1);
+      List<Object?> out = <Object?>[];
+      await p.query(r'$insert', parameters: <Object?>[2, day], transaction: tx);
+      for (int i = 0; i < 2; i++) {
+        PgNativeRows r = await p.queryRows(r'$select',
+            parameters: <Object?>[1], transaction: tx);
+        out.add(r.rows.map((PgNativeRow row) =>
+            '\${row['id']} \${row['t'] is DateTime} \${row['t']}').join(', '));
+      }
+      // no rows, new columns, and no columns
+      out.add((await p.query('SELECT 1 AS a, 2 AS b WHERE false',
+          transaction: tx)).columns.join(','));
+      out.add((await p.query("SELECT repeat('x', 300000) AS x",
+          transaction: tx)).rows.single['x'].length);
+      try {
+        await p.query(r'$insert', parameters: <Object?>[2, day],
+            transaction: tx);
+      } on PgServerException catch (e) {
+        out.add('\${e.code} \${e.constraint}');
+      }
+      await p.rollback(tx);
+      for (int i = 0; i < 2; i++) {
+        try {
+          await (i == 0 ? p.commit(tx) : p.query('SELECT 1', transaction: tx));
+        } on PgException catch (e) {
+          out.add(e.message);
+        }
+      }
+      (m[0] as SendPort).send(out);''',
+      <Object>[answers.sendPort, pool.handle, tx],
+    );
+    const String rows =
+        '1 true 2024-02-29 00:00:00.000Z, 2 true 2024-03-01 00:00:00.000Z';
+    expect(await answers.first.timeout(const Duration(seconds: 20)), <Object?>[
+      rows,
+      rows,
+      'a,b',
+      300000,
+      '23505 pgn_xgroup_pkey',
+      'the transaction is closed',
+      'the transaction is closed',
+    ]);
+    // it is over here too, and the connection is a normal one
+    await expectLater(pool.commit(tx), throwsA(isA<PgException>()));
+    expect(
+      (await pool.query('SELECT count(*) AS n FROM pgn_xgroup'))
+          .rows
+          .single['n'],
+      0,
+    );
+    await pool.query('DROP TABLE pgn_xgroup');
+    pool.close();
+    await settle(app, 0);
+  });
+
+  test('a killed query still counts', () async {
+    String app = 'dpg_slow_$pid';
+    PgNativePool pool = openPool(app, 3);
+    ReceivePort sleeping = ReceivePort();
+    Isolate child = await Isolate.spawn(_sleeper, <Object>[
+      pool.handle,
+      sleeping.sendPort,
+    ]);
+    await sleeping.first;
+    await settle(app, 3);
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    child.kill(priority: Isolate.immediate);
+    Future<PgNativeResult> next = pool.query('SELECT 1 AS n');
+    int most = 0;
+    for (int i = 0; i < 40; i++) {
+      most = max(most, await count(app));
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    expect(most, 3);
+    expect((await next).rows.single['n'], 1);
+    pool.close();
+    await settle(app, 0);
+  });
+
+  test('500 kills at any time: no leak, no wrong answer', () async {
+    String app = 'dpg_kills_$pid';
+    PgNativePool pool = openPool(app, 3);
+    await pool.query('SELECT 1');
+    Random random = Random(7);
+    ReceivePort wrong = ReceivePort();
+    List<Object?> bad = <Object?>[];
+    wrong.listen(bad.add);
+    int most = 0;
+    bool running = true;
+    int before = 0;
+
+    Future<void> lane(int kills) async {
+      for (int i = 0; i < kills; i++) {
+        Isolate child = await Isolate.spawn(_checker, <Object>[
+          pool.handle,
+          wrong.sendPort,
+          random.nextInt(1 << 30),
+        ]);
+        await Future<void>.delayed(
+          Duration(microseconds: random.nextInt(60000)),
+        );
+        child.kill(priority: Isolate.immediate);
+      }
+    }
+
+    Future<void> watch() async {
+      while (running) {
+        most = max(most, await count(app));
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+    }
+
+    // the files of the killed helpers close soon after
+    Future<void> rest() async {
+      for (int i = 0; i < 100 && sockets() > before; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+    }
+
+    await Future.wait(<Future<void>>[for (int i = 0; i < 4; i++) lane(5)]);
+    await Future<void>.delayed(const Duration(seconds: 1));
+    before = sockets() + 3;
+    Future<void> watching = watch();
+    // this isolate wants connections too
+    int own = 0;
+    Future<void> mine() async {
+      while (running) {
+        int n = own++;
+        PgNativeResult r = await pool.query(
+          r'SELECT $1::int AS n',
+          parameters: <Object?>[n],
+        );
+        if (r.rows.single['n'] != n) bad.add('here: $n got ${r.rows}');
+        await Future<void>.delayed(const Duration(milliseconds: 1));
+      }
+    }
+
+    Future<void> asking = mine();
+    await Future.wait(<Future<void>>[for (int i = 0; i < 4; i++) lane(120)])
+        .timeout(const Duration(seconds: 80));
+    running = false;
+    await Future.wait(<Future<void>>[watching, asking])
+        .timeout(const Duration(seconds: 10));
+    List<int> txs = await Future.wait(<Future<int>>[
+      for (int i = 0; i < 3; i++) pool.begin(),
+    ]).timeout(const Duration(seconds: 5));
+    await settle(app, 3);
+    for (int tx in txs) {
+      PgNativeResult r = await pool.query('SELECT 1 AS n', transaction: tx);
+      expect(r.rows.single['n'], 1);
+      await pool.rollback(tx);
+    }
+    wrong.close();
+    expect(bad, isEmpty);
+    expect(own, greaterThan(10));
+    expect(most, inInclusiveRange(1, 3));
+    pool.close();
+    await settle(app, 0);
+    await rest();
+    expect(sockets(), lessThanOrEqualTo(before));
+  }, timeout: const Timeout(Duration(seconds: 120)));
+
   test('queries send no message to the keeper after the warm-up', () async {
     String app = 'dpg_quiet_$pid';
     Future<void> run(PgNativePool pool, int queries, int width) async {
@@ -509,4 +689,48 @@ Future<void> _runner(List<Object> args) async {
     );
     out.send(<Object?>[for (Map<String, dynamic> row in r.rows) ...row.values]);
   }
+}
+
+/// Selects its own numbers until somebody kills it: plain queries at once,
+/// transactions, and pauses in which others take its connections.
+Future<void> _checker(List<Object> args) async {
+  PgNativePool pool = PgNativePool.fromHandle(args[0] as int);
+  SendPort wrong = args[1] as SendPort;
+  Random random = Random(args[2] as int);
+
+  Future<void> check(int tx) async {
+    int n = random.nextInt(1 << 30);
+    try {
+      PgNativeResult r = await pool.query(
+        random.nextBool()
+            ? r'SELECT $1::int AS n'
+            : r'SELECT $1::int AS n, pg_sleep(0.0005)',
+        parameters: <Object?>[n],
+        transaction: tx,
+      );
+      if (r.rows.single['n'] != n) wrong.send('$n got ${r.rows}');
+    } on Object catch (e) {
+      wrong.send('$n: $e');
+    }
+  }
+
+  while (true) {
+    await Future.wait(<Future<void>>[
+      for (int i = random.nextInt(6); i >= 0; i--) check(0),
+    ]);
+    if (random.nextInt(3) == 0) {
+      int tx = await pool.begin();
+      await check(tx);
+      await pool.rollback(tx);
+    }
+    await Future<void>.delayed(Duration(microseconds: random.nextInt(2000)));
+  }
+}
+
+void _sleeper(List<Object> args) {
+  PgNativePool pool = PgNativePool.fromHandle(args[0] as int);
+  for (int i = 0; i < 3; i++) {
+    pool.query('SELECT pg_sleep(1)').ignore();
+  }
+  (args[1] as SendPort).send(0);
 }

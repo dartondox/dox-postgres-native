@@ -30,6 +30,7 @@ part 'engine/connection.dart';
 part 'engine/engine.dart';
 part 'engine/link.dart';
 part 'engine/param_writer.dart';
+part 'engine/peers.dart';
 part 'engine/request.dart';
 part 'engine/state.dart';
 part 'engine/tls.dart';
@@ -414,7 +415,7 @@ class PgNativePool {
     if (kind == _Request.isBegin) {
       _Engine.instance.begin(_pool, request);
     } else {
-      _Engine.instance.end(request, transaction);
+      _Engine.instance.finish(_pool, request, transaction);
     }
     return done.future;
   }

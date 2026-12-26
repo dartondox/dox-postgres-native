@@ -65,6 +65,9 @@ abstract final class Say {
   /// pool: it was idle for some time, so it takes no slot that gets free
   static const int calm = 11;
 
+  /// tag: wants the port of the link that has it, for one of its transactions
+  static const int find = 12;
+
   // ---- to a link ----
 
   /// port of the keeper
@@ -102,6 +105,21 @@ abstract final class Say {
 
   /// pool, keep, spare: see `Seat`
   static const int share = 30;
+
+  /// tag, port: the answer to [find]
+  static const int found = 31;
+
+  /// tag: the link that has it is not there, or ended after a [found]
+  static const int left = 32;
+
+  // ---- from link to link, with no id ----
+
+  /// port of the one that asks, its number for the request, transaction, kind,
+  /// sql, binary, tail: see `_Request`
+  static const int run = 40;
+
+  /// the number, columns, rows, error of the server, other error: the answer
+  static const int done = 41;
 }
 
 /// All that makes a pool. The same settings share one pool.
@@ -350,6 +368,9 @@ final class _Link {
   bool ready = false;
 
   final Map<int, _Slot> slots = <int, _Slot>{};
+
+  /// The links that have its port, by id. They hear of its end.
+  final Map<int, _Link> askers = <int, _Link>{};
 }
 
 /// The right to have one connection, and its socket.
@@ -495,6 +516,9 @@ final class Keeper {
       case [Say.join, int id, int handle]:
         _Link? link = _links[id];
         if (link != null) _join(link, handle);
+      case [Say.find, int id, int tag]:
+        _Link? link = _links[id];
+        if (link != null) _find(link, tag);
       case [Say.want, int id, int pool, int have, int more, bool stuck]
           when have >= 0 && more >= 0:
         _LinkSeat? seat = _pools[pool]?.seats[id];
@@ -550,15 +574,34 @@ final class Keeper {
   /// The isolate of [link] ended: nobody uses its sockets any more.
   void _end(_Link link) {
     _links.remove(link.id);
-    for (_Slot slot in link.slots.values.toList()) {
-      _free(slot);
-    }
+    // the seats first: a slot that gets free here must not go to this link
+    List<_Pool> pools = <_Pool>[];
     for (_Pool pool in _pools.values) {
       _LinkSeat? seat = pool.seats.remove(link.id);
       if (seat == null) continue;
       pool.shares.seats.remove(seat);
-      _balance(pool);
+      pools.add(pool);
     }
+    for (_Slot slot in link.slots.values.toList()) {
+      _leave(slot);
+    }
+    pools.forEach(_balance);
+    // its transactions are over, or roll back when their statement ends
+    for (_Link asker in link.askers.values) {
+      asker.port.send(<Object>[Say.left, link.tag]);
+    }
+    for (_Link other in _links.values) {
+      other.askers.remove(link.id);
+    }
+  }
+
+  void _find(_Link link, int tag) {
+    for (_Link other in _links.values) {
+      if (other.tag != tag) continue;
+      other.askers[link.id] = link;
+      return link.port.send(<Object>[Say.found, tag, other.port]);
+    }
+    link.port.send(<Object>[Say.left, tag]);
   }
 
   // ---- pools ----
@@ -765,6 +808,39 @@ final class Keeper {
     seat.link.slots.remove(slot.id);
     seat.held--;
     seat.pool.open--;
+  }
+
+  /// How long the slot of a dead link waits for the server.
+  static const Duration _leaveTime = Duration(seconds: 5);
+  static const Duration _leaveStep = Duration(milliseconds: 2);
+
+  /// what a dead link did not read
+  final Uint8List _rest = Uint8List(65536);
+
+  /// The end of a slot whose link is dead. The server sees the end of a
+  /// connection only after the statement that runs there. Until then it still
+  /// counts, or the server would have more than `max`.
+  // ponytail: looks each 2 ms, and after 5 s the place is free with no answer
+  // of the server. A cancel request would end a long statement earlier.
+  void _leave(_Slot slot) {
+    // an error: the connect did not end, or the connection is broken
+    if (slot.fd < 0 || c.shutdownWrite(slot.fd) != 0) return _free(slot);
+    _drain(slot, Stopwatch()..start());
+  }
+
+  void _drain(_Slot slot, Stopwatch time) {
+    int got = 1;
+    // a limit: the other links wait
+    for (int i = 0; i < 16 && got > 0; i++) {
+      got = c.recv(slot.fd, _rest, _rest.length);
+    }
+    bool open = got > 0 || (got < 0 && c.isWait(c.errno()));
+    if (open && time.elapsed < _leaveTime) {
+      Timer(_leaveStep, () => _drain(slot, time));
+      return;
+    }
+    _free(slot);
+    _balance(slot.seat!.pool);
   }
 
   void _closeSocket(_Slot slot) {

@@ -5,6 +5,9 @@ import 'dart:typed_data';
 class ParsedSql {
   ParsedSql._(String sql, this._names) : sql = utf8.encode(sql);
 
+  /// SQL that another isolate parsed.
+  ParsedSql.bytes(this.sql) : _names = null;
+
   /// the SQL with `$1, $2...` as the server wants it, in UTF-8
   final Uint8List sql;
 

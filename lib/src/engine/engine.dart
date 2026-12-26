@@ -304,6 +304,7 @@ final class _Engine {
   final Map<int, _Conn> conns = <int, _Conn>{};
 
   late final _Link link = _Link(this);
+  late final _Peers peers = _Peers(this);
 
   /// by handle
   final Map<int, _Pool> _pools = <int, _Pool>{};
@@ -449,7 +450,7 @@ final class _Engine {
     _Conn? conn;
     if (transaction != 0) {
       conn = _txs[transaction];
-      if (conn == null) return _noTx(request, transaction);
+      if (conn == null) return _elsewhere(pool, request, values, transaction);
     } else if (pool.closed) {
       return request.refuse(pool.refusal);
     } else if (pool.queue.isEmpty) {
@@ -458,10 +459,7 @@ final class _Engine {
     if (conn != null && !conn.holds && request is! _Solo) {
       conn.write(request, values);
     } else {
-      // the app can change its values while the request waits
-      _scratch._reset();
-      _scratch._tail(values, request.binary);
-      request.tail = _scratch._out.sublist(0, _scratch._len);
+      _encode(request, values);
       if (conn != null) {
         conn.add(request);
       } else if (!_wait(pool, request)) {
@@ -469,6 +467,13 @@ final class _Engine {
       }
     }
     _count(request, conn?.pool ?? pool);
+  }
+
+  /// The app can change its values while the request waits.
+  void _encode(_Request request, List<Object?> values) {
+    _scratch._reset();
+    _scratch._tail(values, request.binary);
+    request.tail = _scratch._out.sublist(0, _scratch._len);
   }
 
   void begin(_Pool pool, _Request request) {
@@ -490,9 +495,14 @@ final class _Engine {
     _txs[id] = conn;
   }
 
+  /// Ends a transaction of this isolate or of another one. [pool]: of the call.
+  void finish(_Pool pool, _Request request, int transaction) {
+    if (_txs.containsKey(transaction)) return end(request, transaction);
+    _elsewhere(pool, request, const <Object?>[], transaction);
+  }
+
   void end(_Request request, int transaction) {
-    _Conn? conn = _txs[transaction];
-    if (conn == null) return _noTx(request, transaction);
+    _Conn conn = _txs[transaction]!;
     // new requests of this transaction fail from now on
     forget(conn);
     conn.add(request);
@@ -506,16 +516,35 @@ final class _Engine {
     conn.tx = 0;
   }
 
-  void _noTx(_Request request, int transaction) => request.refuse(
-    transaction == 0
-        ? PgException('no transaction to end')
-        : owns(transaction)
-        ? PgException('the transaction is closed')
-        : UnsupportedError(
-            'dox_postgres_native: a transaction of another isolate can not '
-            'be used yet',
-          ),
-  );
+  static PgException closedTx() => PgException('the transaction is closed');
+
+  /// This isolate has no [transaction]: maybe another one has it.
+  void _elsewhere(
+    _Pool pool,
+    _Request request,
+    List<Object?> values,
+    int transaction,
+  ) {
+    if (transaction == 0) {
+      return request.refuse(PgException('no transaction to end'));
+    }
+    if (owns(transaction)) return request.refuse(closedTx());
+    if (request is _Solo) {
+      return request.refuse(
+        PgException(
+          'a stream or a query with a cancel token works only in the isolate '
+          'that started the transaction',
+        ),
+      );
+    }
+    if (request.kind == _Request.isQuery) _encode(request, values);
+    try {
+      peers.send(request, transaction, pool);
+    } on Object catch (e) {
+      return request.refuse(e);
+    }
+    _count(request, pool);
+  }
 
   // ---- send ----
 
@@ -641,7 +670,7 @@ final class _Engine {
       // a closed pool finishes its requests
       for (_Conn conn in conns.values) conn.pool,
     };
-    int next = _never;
+    int next = peers.expire(now);
     for (_Pool pool in pools) {
       for (_Conn conn in pool.conns.toList()) {
         next = min(next, conn.expire());

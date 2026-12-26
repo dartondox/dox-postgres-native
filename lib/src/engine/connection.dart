@@ -863,9 +863,7 @@ final class _Conn extends _ParamWriter {
       } on Object catch (e, stack) {
         // one bad value fails its own request, and the next message goes on
         _Request? request = _head;
-        PgException error = PgException(
-          'dox_postgres_native: can not read the result: $e',
-        );
+        PgException error = _unreadable(e);
         if (request == null) {
           lost(error);
           return false;
@@ -881,6 +879,9 @@ final class _Conn extends _ParamWriter {
     if (pool.tight && load == 0 && tx == 0) pool.release();
     return state != closed;
   }
+
+  static PgException _unreadable(Object why) =>
+      PgException('dox_postgres_native: can not read the result: $why');
 
   /// The end of the message at [at], or -1 when it is not all there.
   static int _endOf(ByteData d, int at, int end) {
@@ -946,7 +947,11 @@ final class _Conn extends _ParamWriter {
       }
       switch (type) {
         case 0x44: // D
-          if (request.error == null) _row(request, b, d, at, next);
+          if (request is _Relay) {
+            request.row(b, start, next);
+          } else if (request.error == null) {
+            _row(request, b, d, at, next);
+          }
         case 0x43: // C
           if (_isDdl(b, at, next)) pool.schemaChanged();
           if (request is _Solo) _lastRows(request);
@@ -970,6 +975,7 @@ final class _Conn extends _ParamWriter {
         case 0x6e: // n, no columns
           _setColumns(request, _Columns.none);
         case 0x45: // E
+          if (request is _Relay) request.refused(b, at, next);
           _onError(request, _serverError(b, at, next));
         default:
         // ParseComplete, BindComplete, CloseComplete and the like
@@ -1077,7 +1083,7 @@ final class _Conn extends _ParamWriter {
 
   /// A DataRow: count u16, then per value i32 length (-1: null) and bytes.
   /// The values come straight from the receive buffer.
-  void _row(_Request request, Uint8List b, ByteData d, int at, int end) {
+  static void _row(_Request request, Uint8List b, ByteData d, int at, int end) {
     _Columns? columns = request.columns ??= request.stmt?.columns;
     if (columns == null) _Broken.badMessage();
     List<int> oids = columns.oids;

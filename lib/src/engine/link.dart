@@ -35,6 +35,8 @@ final class _Link {
   /// the connections by their slot
   final Map<int, _Conn> _slots = <int, _Conn>{};
 
+  SendPort get port => _port.sendPort;
+
   /// Finds the keeper. Throws when that is not possible.
   void start() {
     Object? failure = _failure;
@@ -127,6 +129,36 @@ final class _Link {
         pools[id]?.filled();
       case [Say.share, int id, int keep, bool spare] when keep >= 0:
         pools[id]?.limit(keep, spare);
+      case [Say.found, int tag, SendPort port]:
+        _engine.peers.found(tag, port);
+      case [Say.left, int tag]:
+        _engine.peers.left(tag);
+      case [
+            Say.run,
+            SendPort from,
+            int key,
+            int transaction,
+            int kind,
+            Uint8List sql,
+            Uint8List? binary,
+            Uint8List? tail,
+          ]
+          when kind == _Request.isQuery && tail != null ||
+              kind == _Request.isCommit ||
+              kind == _Request.isRollback:
+        _Relay relay = _Relay(from, key, kind, ParsedSql.bytes(sql))
+          ..binary = binary
+          ..tail = tail;
+        _engine.peers.run(relay, transaction);
+      case [
+        Say.done,
+        int key,
+        Uint8List? head,
+        Uint8List rows,
+        Uint8List? failure,
+        String? error,
+      ]:
+        _engine.peers.done(key, head, rows, failure, error);
       case [Say.shut, int id]:
         _Pool? pool = pools.remove(id);
         if (pool != null) _engine.drop(pool);
