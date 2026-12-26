@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:dox_postgres_native/dox_postgres_native.dart';
 import 'package:test/test.dart';
+
+import 'fake_server.dart';
 
 // No database needed: a socket on a loopback port plays the server, and
 // sends messages that a good server never sends. The query must fail with a
@@ -153,6 +156,40 @@ void main() {
       await reply(<int>[...columns, ...row, ...columns, ...end]),
       fails(bad),
     );
+  });
+
+  test('a statement with no word on its columns is not kept', () async {
+    List<int> silent = <int>[
+      ...message('1', <int>[]),
+      ...message('2', <int>[]),
+      ...message('C', 'SELECT 0\x00'.codeUnits),
+      ...ready,
+    ];
+    int asked = 0;
+    FakeServer server = await FakeServer.start((
+      Socket client,
+      int number,
+      int step,
+      Uint8List b,
+    ) {
+      if (step == 0) return client.add(FakeServer.login);
+      // the second time, the server is good
+      client.add(asked++ == 0 ? silent : FakeServer.done);
+    });
+    PgNativePool pool = PgNativePool.open(
+      host: '127.0.0.1',
+      port: server.port,
+      user: 'u',
+      database: 'd',
+      maxConnections: 1,
+    );
+    await expectLater(pool.query('SELECT n'), throwsA(fails('no columns')));
+    // the connection goes to another isolate, with its statements
+    int handle = pool.handle;
+    expect(await Isolate.run(() => _rowsOf(handle)), 0);
+    expect(server.connections, 1, reason: 'it moved');
+    pool.close();
+    await server.stop();
   });
 
   test('a value of a wrong length fails its query only', () async {
@@ -309,3 +346,10 @@ void main() {
     });
   });
 }
+
+Future<int> _rowsOf(int handle) async =>
+    (await PgNativePool.fromHandle(handle)
+            .query('SELECT n')
+            .timeout(const Duration(seconds: 5)))
+        .rows
+        .length;

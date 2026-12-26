@@ -528,7 +528,11 @@ void main() {
       Object? error = await failure(
         pool.query("SELECT 'private'").timeout(const Duration(seconds: 5)),
       );
-      expect('$error', contains('out of order'), reason: e.key);
+      expect(
+        '$error',
+        contains('ready before the end of the login'),
+        reason: e.key,
+      );
       expect(got, isNot(contains('private')), reason: e.key);
       pool.close();
       await fake.stop();

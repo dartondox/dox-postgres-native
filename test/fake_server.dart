@@ -27,8 +27,10 @@ final class FakeServer {
   /// [answer] gets each part that a client sends: the number of the client, and
   /// of the part.
   static Future<FakeServer> start(
-    void Function(Socket client, int number, int step, Uint8List b) answer,
-  ) async => FakeServer._(await ServerSocket.bind('127.0.0.1', 0), answer);
+    void Function(Socket client, int number, int step, Uint8List b) answer, {
+    Object host = '127.0.0.1',
+    int port = 0,
+  }) async => FakeServer._(await ServerSocket.bind(host, port), answer);
 
   Future<void> stop() => _server.close();
 

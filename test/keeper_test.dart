@@ -6,6 +6,7 @@ import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:dox_io/libc.dart' as c;
 import 'package:dox_postgres_native/dox_postgres_native.dart';
 import 'package:dox_postgres_native/src/engine/hosts.dart';
 import 'package:dox_postgres_native/src/engine/keeper.dart';
@@ -325,6 +326,16 @@ void _keeper() {
     List<Object?> grant = await next(Say.grant);
     await clients.moveNext();
     Socket client = clients.current;
+    int option(int level, int name) {
+      Uint8List value = Uint8List(4);
+      expect(c.getOption(grant[3]! as int, level, name, value), 0);
+      return ByteData.sublistView(value).getInt32(0, Endian.host);
+    }
+
+    expect(option(c.solSocket, c.soKeepAlive), isNot(0));
+    expect(option(c.ipprotoTcp, c.tcpKeepIdle), 60);
+    expect(option(c.ipprotoTcp, c.tcpKeepInterval), 10);
+    expect(option(c.ipprotoTcp, c.tcpKeepCount), 6);
     give(grant[2]);
     want();
     List<Object?> take = await next(Say.take);
@@ -500,6 +511,61 @@ void _keeper() {
       <String>['run', 'test/fake_keeper.dart'],
     ).timeout(const Duration(seconds: 60));
     expect('${result.stdout}', contains('ok'), reason: '${result.stderr}');
+  });
+
+  for (var (String what, String name) in <(String, String)>[
+    ('an address with no answer leaves time for the next one', 'hole'),
+    ('a new address is used after the age of a connection', 'failover'),
+  ]) {
+    test(what, () async {
+      ProcessResult result = await Process.run(
+        Platform.resolvedExecutable,
+        <String>['run', 'test/fake_dns.dart', name],
+      ).timeout(const Duration(seconds: 60));
+      expect('${result.stdout}', contains('ok'), reason: '${result.stderr}');
+    });
+  }
+
+  test('a request fails at its own time while its connection starts', () async {
+    // no answer to the login
+    FakeServer server = await FakeServer.start((_, _, _, _) {});
+    PgNativePool pool = PgNativePool.open(
+      host: '127.0.0.1',
+      port: server.port,
+      user: 'u',
+      database: 'd',
+      maxConnections: 1,
+      requestTimeout: const Duration(seconds: 1),
+    );
+    Matcher late = throwsA(
+      isA<PgException>().having(
+        (PgException e) => e.message,
+        'message',
+        contains('timeout, no answer in 1 s'),
+      ),
+    );
+    Stopwatch time = Stopwatch()..start();
+    List<Future<void>> first = <Future<void>>[
+      expectLater(pool.query('SELECT 1'), late),
+      expectLater(pool.begin(), late),
+      expectLater(pool.stream('SELECT 1').toList(), late),
+    ];
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    int from = time.elapsedMilliseconds;
+    Future<int> second = expectLater(
+      pool.query('SELECT 2'),
+      late,
+    ).then((_) => time.elapsedMilliseconds - from);
+    await Future.wait(first);
+    expect(time.elapsedMilliseconds, inInclusiveRange(950, 1400));
+    // it came later, so it has its whole time
+    expect(await second, inInclusiveRange(950, 1400));
+    // the login that nobody waits for closes: the next request has a new one
+    int before = server.connections;
+    await expectLater(pool.query('SELECT 3'), late);
+    expect(server.connections, before + 1);
+    pool.close();
+    await server.stop();
   });
 
   test('an isolate that ends before it is ready leaves nothing', () async {

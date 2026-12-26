@@ -54,6 +54,9 @@ base class _Request {
   Object? error;
   StackTrace? stack;
 
+  /// of a transaction
+  bool get isEnd => kind == isCommit || kind == isRollback;
+
   static Uint8List? binaryOf(List<Object?> values) {
     Uint8List? binary;
     for (int i = 0; i < values.length; i++) {

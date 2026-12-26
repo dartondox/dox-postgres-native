@@ -119,6 +119,10 @@ final class _Conn extends _ParamWriter {
   /// connect and login must be done by then
   int _until = 0;
 
+  /// The connect to this address must be done by then: the next one gets its
+  /// part of the time too.
+  int _dialUntil = _Engine._never;
+
   /// -1: none now
   int _fd = -1;
 
@@ -205,9 +209,18 @@ final class _Conn extends _ParamWriter {
 
   // ---- connect ----
 
-  /// The connect of the socket [fd] to [address] is on the way.
-  void dial(int fd, String address, int ticket) {
+  /// The connect of the socket [fd] to [address] is on the way. [more]: how many
+  /// addresses come after it.
+  void dial(int fd, String address, int ticket, int more) {
     _Engine engine = _Engine.instance;
+    if (more > 0) {
+      // the first request has not more time than [_Pool.timeout]
+      int now = Timeline.now;
+      int whole = min(_connectTime, pool.timeout);
+      int left = max(0, _born + whole - now);
+      _dialUntil = now + left ~/ (more + 1);
+      engine.dueAt(_dialUntil);
+    }
     _ticket = ticket;
     _fd = fd;
     _address = address;
@@ -313,6 +326,7 @@ final class _Conn extends _ParamWriter {
   /// Gives the socket back for one to the next address. [why]: what this one
   /// said.
   void _redial(String why) {
+    _dialUntil = _Engine._never;
     _leaveSocket();
     _Engine.instance.link.send(Say.redial, <Object>[slot, why]);
   }
@@ -324,6 +338,7 @@ final class _Conn extends _ParamWriter {
     if (up < 0) {
       return _redial(error != 0 ? c.errorText(error) : 'the connect failed');
     }
+    _dialUntil = _Engine._never;
     _Engine.instance.poller.set(_fd, c.epollIn, use: use);
     if (_ticket != 0) {
       state = asking;
@@ -719,6 +734,13 @@ final class _Conn extends _ParamWriter {
     Uint8List? binary,
   ) => _Stmt(moved.key(at), sql, binary, moved.name(at), moved.head(at), at);
 
+  /// The next query prepares the statement again.
+  void _forget(_Stmt stmt) {
+    if (!identical(_stmts[stmt.key], stmt)) return;
+    _drop(stmt);
+    _closing.add(stmt.name);
+  }
+
   /// The server does not have [stmt] any more, or soon.
   void _drop(_Stmt stmt) {
     _stmts.remove(stmt.key);
@@ -982,7 +1004,13 @@ final class _Conn extends _ParamWriter {
           Uint8List key = _key = b.sublist(at + 5, next);
           _Engine.instance.link.send(Say.key, <Object>[slot, key]);
         case 0x5a: // Z
-          if (!_login.isDone) throw _Broken(_login.outOfOrder());
+          if (!_login.isDone) {
+            throw _Broken(
+              pool.config.error(
+                'the server is ready before the end of the login',
+              ),
+            );
+          }
           state = ready;
           _last = _Engine.instance.now;
           if (pool.maxAge != 0) _Engine.instance.dueAt(_born + pool.maxAge);
@@ -1056,6 +1084,11 @@ final class _Conn extends _ParamWriter {
 
   /// [idle]: the server is in no transaction.
   void _finish(_Request request, bool idle) {
+    _Stmt? stmt = request.stmt;
+    if (request.parsing && stmt != null && stmt.columns == null) {
+      // the server did not say them, so nobody can use it again
+      _forget(stmt);
+    }
     _last = _Engine.instance.now;
     Object? error = request.error;
     bool again = request.again;
@@ -1098,11 +1131,7 @@ final class _Conn extends _ParamWriter {
     _Stmt? stmt = request.stmt;
     if (stmt != null) {
       bool old = error.code == '26000' || error.code == '0A000';
-      if ((old || request.parsing && stmt.columns == null) &&
-          identical(_stmts[stmt.key], stmt)) {
-        _drop(stmt);
-        _closing.add(stmt.name);
-      }
+      if (old || request.parsing && stmt.columns == null) _forget(stmt);
       if (old && !request.parsing) request.again = true;
     }
     request.error ??= error;
@@ -1208,19 +1237,25 @@ final class _Conn extends _ParamWriter {
   int expire() {
     _Engine engine = _Engine.instance;
     int now = engine.now;
+    int next = _early.isEmpty ? _Engine._never : _expireEarly(now);
     if (state != ready) {
-      if (now < _until) return _until;
-      _stale = true;
-      lost(pool.config.error('connection timed out'));
-      return _Engine._never;
+      if (state == closed) return _Engine._never;
+      if (now >= _until) {
+        _stale = true;
+        lost(pool.config.error('connection timed out'));
+        return _Engine._never;
+      }
+      if (now >= _dialUntil) _redial('connection timed out');
+      return min(next, min(_until, _dialUntil));
     }
-    int next = _Engine._never;
     if (pool.maxAge != 0 && !_old) {
-      next = _born + pool.maxAge;
-      if (now >= next) {
-        _old = true;
-        next = _Engine._never;
+      int at = _born + pool.maxAge;
+      if (now >= at) {
+        // the host can have another address after such a time
+        _old = _stale = true;
         _update();
+      } else {
+        next = min(next, at);
       }
     }
     _Request? first = _head;
@@ -1260,6 +1295,39 @@ final class _Conn extends _ParamWriter {
     if (!_old && now < rested) return min(next, rested);
     close();
     return _Engine._never;
+  }
+
+  /// Fails the requests that wait here over their time. Gives the next time.
+  int _expireEarly(int now) {
+    int next = _Engine._never;
+    List<_Request> late = <_Request>[];
+    List<_Request> others = <_Request>[];
+    for (_Request request in _early) {
+      int at = request.at + pool.timeout;
+      (now < at ? others : late).add(request);
+      if (now < at) next = min(next, at);
+    }
+    if (late.isEmpty) return next;
+    // Nobody waits for the login any more, or a transaction would stay open: its
+    // end is not sent.
+    if (state != ready && others.isEmpty ||
+        late.any((_Request request) => request.isEnd)) {
+      _stale = true;
+      lost(pool.timedOut());
+      return _Engine._never;
+    }
+    _early = others;
+    load -= late.length;
+    for (_Request request in late) {
+      if (request.kind == _Request.isBegin) _Engine.instance.forget(this);
+      // a late cancel must not stop another one
+      if (request is _Solo) request.conn = null;
+      request.fail(pool.timedOut());
+    }
+    proceed();
+    _update();
+    _freed();
+    return next;
   }
 
   /// The connection broke: its requests fail. One that has an error of the
