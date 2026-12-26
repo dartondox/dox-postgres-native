@@ -195,7 +195,13 @@ PgNativePool pool = PgNativePool.open(
 - `prefer` and `require` do not use it.
 
 TLS uses the TLS library of `dox_io` (`libdox_tls`). The build hook of `dox_io` gets that library, with no step from you. Read the [dox_io README](https://pub.dev/packages/dox_io) for the sources that the hook uses.
-Use `dart run`, `dart test` or `dart build cli`. `dart compile exe` does not run build hooks, so a program from it has no TLS library. Connections without TLS operate without the library.
+Connections without TLS do not use the library.
+
+## Build your program
+
+- `dart run` and `dart test` operate as usual.
+- For a release, use `dart build cli`. It writes the program into `build/cli/<system>/bundle/bin/` and the TLS library into `build/cli/<system>/bundle/lib/`. Keep the `bin` folder and the `lib` folder together.
+- `dart compile exe` and `dart compile aot-snapshot` do not build a program that uses this package. `dox_io` has a build hook, and Dart stops with this message: `'dart compile' does not support build hooks, use 'dart build' instead.`
 
 ## Features
 

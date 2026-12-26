@@ -2,12 +2,13 @@
 
 - The engine is now Dart. Before, it was a Rust library. The sockets are those of the `dox_io` package. The API does not change.
 - This package has no native library and no build hook. There is no download, and you do not need Rust. The user defines `lib_path` and `skip` of `dox_postgres_native` have no effect now. TLS uses the library of `dox_io`, which the build hook of `dox_io` gets.
+- As before, build a program with `dart build cli`. `dart compile exe` does not build it, because `dox_io` has a build hook.
 - Faster. In our database benchmark (Linux, 256 HTTP connections), the Dart engine gives more requests per second than the Rust engine. The server memory is lower in all three tests.
   - 1 isolate, 10 database connections: approximately 10% more.
   - 2 isolates, 10 database connections: approximately 5% more.
   - 2 isolates, 256 database connections: approximately 19% more.
 - Changed: `sslMode: verify-ca` without `sslRootCert` now also checks the host name, as `verify-full` does. With the public certificate authorities, a check without the name is not safe. With `sslRootCert`, `verify-ca` checks only the chain, as before.
-- Changed: when an isolate is killed, the driver cancels its query on the server after 100 ms. Before, the query ran to its end. Thus a long write of a killed isolate is rolled back.
+- Changed: when an isolate is killed, the driver cancels its query on the server after 100 ms at most. Before, the query ran to its end. Thus a long write of a killed isolate is rolled back.
 - Changed: an isolate that runs long synchronous code keeps its idle connections until it returns to its event loop.
 - Changed: the driver does not read the environment variable `SSL_CERT_FILE`. Use `sslRootCert`.
 - Changed: a SCRAM login with more than 1,000,000 rounds is refused. The rounds come from the server, and they block the isolate.
