@@ -87,11 +87,16 @@ void main() {
       Future<Object?> slow = pool
           .query('SELECT pg_sleep(5)')
           .then<Object?>((_) => 'ok', onError: (Object e) => e);
-      await Future<void>.delayed(const Duration(milliseconds: 300));
-      await admin.query(
-        'SELECT pg_terminate_backend(pid) FROM pg_stat_activity '
-        "WHERE application_name = 'dpg_killed'",
-      );
+      // until the query runs there
+      for (int i = 0, ended = 0; i < 80 && ended == 0; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        PgNativeResult r = await admin.query(
+          'SELECT pg_terminate_backend(pid) FROM pg_stat_activity '
+          "WHERE application_name = 'dpg_killed' AND state = 'active' "
+          "AND query LIKE '%pg_sleep%'",
+        );
+        ended = r.rows.length;
+      }
       Object? e = await slow.timeout(const Duration(seconds: 3));
       expect(e, isA<PgServerException>());
       expect((e as PgServerException).code, '57P01');

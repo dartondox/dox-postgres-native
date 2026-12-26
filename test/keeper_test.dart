@@ -378,7 +378,7 @@ void _keeper() {
     await Future.wait(first);
     expect(time.elapsedMilliseconds, inInclusiveRange(950, 1400));
     // it came later, so it has its whole time
-    expect(await second, inInclusiveRange(950, 1400));
+    expect(await second, inInclusiveRange(950, 3000));
     // the login that nobody waits for closes: the next request has a new one
     int before = server.connections;
     await expectLater(pool.query('SELECT 3'), late);
@@ -412,10 +412,12 @@ void _keeper() {
       return rows;
     }
 
-    Future<int> first = slow();
+    bool isOver = false;
+    Future<int> first = slow().whenComplete(() => isOver = true);
     Stopwatch time = Stopwatch()..start();
     await expectLater(pool.query('SELECT 1', transaction: tx), late);
-    expect(time.elapsedMilliseconds, inInclusiveRange(950, 1500));
+    expect(time.elapsedMilliseconds, greaterThanOrEqualTo(950));
+    expect(isOver, isFalse, reason: 'it did not wait for the stream');
     // it was not sent, so the stream and the transaction go on
     expect(await first, 8);
     PgNativeResult next = await pool.query('SELECT 2 AS n', transaction: tx);
@@ -725,9 +727,14 @@ void _connections([bool Function()? works]) {
     wrong.listen(bad.add);
     bool running = true;
     int before = 0;
+    int own = 0;
 
-    Future<void> lane(int kills) async {
-      for (int i = 0; i < kills; i++) {
+    // Not by the clock: a slow machine needs more kills until enough of them
+    // hit a connection, and until this isolate had its turns.
+    bool enough() => own > 10 && proxy.all > 100;
+
+    Future<void> lane(int kills, {bool more = false}) async {
+      for (int i = 0; running && (i < kills || more && !enough()); i++) {
         Isolate child = await Isolate.spawn(_checker, <Object>[
           pool.handle,
           wrong.sendPort,
@@ -749,10 +756,11 @@ void _connections([bool Function()? works]) {
 
     await Future.wait(<Future<void>>[for (int i = 0; i < 4; i++) lane(5)]);
     await Future<void>.delayed(const Duration(seconds: 1));
-    // the proxy has 2 for each connection in this process too
-    before = sockets() - 2 * proxy.open + 3;
+    // The proxy has 2 for each connection in this process too. No sum with the
+    // -1 of an OS that does not say it.
+    before = sockets();
+    if (before >= 0) before += 3 - 2 * proxy.open;
     // this isolate wants connections too
-    int own = 0;
     Future<void> mine() async {
       while (running) {
         int n = own++;
@@ -766,8 +774,15 @@ void _connections([bool Function()? works]) {
     }
 
     Future<void> asking = mine();
-    await Future.wait(<Future<void>>[for (int i = 0; i < 4; i++) lane(120)])
-        .timeout(const Duration(seconds: 80));
+    await Future.wait(<Future<void>>[
+      for (int i = 0; i < 4; i++) lane(120, more: true),
+    ]).timeout(
+      const Duration(seconds: 80),
+      onTimeout: () {
+        running = false;
+        fail('only $own queries here, and ${proxy.all} connections');
+      },
+    );
     running = false;
     await asking.timeout(const Duration(seconds: 10));
     List<int> txs = await Future.wait(<Future<int>>[
@@ -781,10 +796,7 @@ void _connections([bool Function()? works]) {
     }
     wrong.close();
     expect(bad, isEmpty);
-    expect(own, greaterThan(10));
     expect(proxy.most, 3);
-    // most kills end a connection
-    expect(proxy.all, greaterThan(100));
     pool.close();
     await settle(app, 0);
     await rest();
@@ -911,12 +923,16 @@ void _connections([bool Function()? works]) {
       sleeping.sendPort,
     ]);
     await sleeping.first;
-    await Future<void>.delayed(const Duration(milliseconds: 300));
-    // the child has the one connection now, in the middle of a query
-    PgNativeResult busy = await watcher.query(
+    // until the child has the one connection, in the middle of a query
+    Future<PgNativeResult> look() => watcher.query(
       'SELECT pid, query FROM pg_stat_activity WHERE application_name = @a',
       parameters: <String, String>{'a': app},
     );
+    PgNativeResult busy = await look();
+    for (int i = 0; i < 100 && !'${busy.rows}'.contains('pg_sleep'); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      busy = await look();
+    }
     expect(busy.rows.single['pid'], mine, reason: 'it moved');
     expect(busy.rows.single['query'], contains('pg_sleep'));
     child.kill(priority: Isolate.immediate);

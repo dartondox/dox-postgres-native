@@ -386,7 +386,7 @@ void main() {
     PgNativePool pool = openPool(app, 2);
     debugSetTimeout(pool.handle, const Duration(milliseconds: 500));
     await expectLater(
-      pool.query('SELECT pg_sleep(3)'),
+      pool.query('SELECT pg_sleep(10)'),
       throwsA(
         isA<PgException>().having(
           (PgException e) => e.message,
@@ -395,14 +395,18 @@ void main() {
         ),
       ),
     );
-    // the server stopped it too, it does not sleep the 3 s
-    await Future<void>.delayed(const Duration(milliseconds: 500));
-    PgNativeResult asleep = await watcher.query(
-      'SELECT count(*) AS n FROM pg_stat_activity WHERE application_name = @a '
-      "AND state = 'active'",
-      parameters: <String, String>{'a': app},
-    );
-    expect(asleep.rows.single['n'], 0);
+    // the server stops it too, it does not sleep the 10 s
+    Object? asleep;
+    for (int i = 0; i < 100 && asleep != 0; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      PgNativeResult r = await watcher.query(
+        'SELECT count(*) AS n FROM pg_stat_activity '
+        "WHERE application_name = @a AND state = 'active'",
+        parameters: <String, String>{'a': app},
+      );
+      asleep = r.rows.single['n'];
+    }
+    expect(asleep, 0);
     // its connection closed: a new one works
     expect((await pool.query('SELECT 1 AS n')).rows.single['n'], 1);
     int tx = await pool.begin();

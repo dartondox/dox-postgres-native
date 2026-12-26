@@ -76,8 +76,11 @@ final class CountingProxy {
 
   int get port => _server.port;
 
+  /// On the first address of `localhost`, which the driver tries first. A
+  /// connect that is refused takes 2 s on Windows, so on another address each
+  /// new connection would wait for that long.
   static Future<CountingProxy> start(String host, int to) async =>
-      CountingProxy._(await ServerSocket.bind('127.0.0.1', 0), host, to);
+      CountingProxy._(await ServerSocket.bind('localhost', 0), host, to);
 
   Future<void> stop() => _server.close();
 
