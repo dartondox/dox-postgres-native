@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:developer' show Timeline;
+import 'dart:ffi' show NativePort;
 import 'dart:io'
     show
         File,
@@ -11,6 +12,7 @@ import 'dart:io'
         Socket,
         TlsException,
         X509Certificate;
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -18,12 +20,14 @@ import 'package:dox_io/libc.dart' as c;
 import 'package:dox_io/poller.dart';
 import 'package:dox_io/tls.dart';
 import 'package:dox_io/waker.dart';
+import 'package:dox_postgres_native/src/engine/keeper.dart';
 import 'package:dox_postgres_native/src/engine/login.dart';
 import 'package:dox_postgres_native/src/exceptions.dart';
 import 'package:dox_postgres_native/src/sql.dart';
 
 part 'engine/connection.dart';
 part 'engine/engine.dart';
+part 'engine/link.dart';
 part 'engine/param_writer.dart';
 part 'engine/request.dart';
 part 'engine/tls.dart';
@@ -98,32 +102,31 @@ class PgCancelToken {
 /// );
 /// ```
 ///
-/// Connections open when they are needed. Each isolate has its own pool of
-/// `maxConnections`. In one isolate, the same settings share one pool.
+/// Connections open when they are needed. All isolates that open the same
+/// settings share one pool: `maxConnections` is the limit of the process.
 class PgNativePool {
-  PgNativePool.fromHandle(this.handle) : _pool = _Engine.instance.find(handle);
+  /// The pool with the [handle] of a pool of this isolate or another one.
+  PgNativePool.fromHandle(this.handle) : _found = _Engine.instance.find(handle);
 
-  /// the pool id. It works only in the isolate that opened the pool.
+  /// The pool id. Send it to another isolate, and use it there with
+  /// [PgNativePool.fromHandle].
   final int handle;
 
-  /// null: the pool of [handle] is closed, or of another isolate
-  final _Pool? _pool;
+  _Pool _found;
+
+  _Pool get _pool {
+    _Pool? same = _found.same;
+    return same == null ? _found : _found = same;
+  }
 
   /// true after [close]. The shared pool can stay open for other users of
   /// the same settings, so this object must refuse new work by itself.
   bool _closed = false;
 
   /// Why this pool takes no request now.
-  Object _refusal(PgCancelToken? token) {
-    if (_closed) return StateError('PgNativePool is closed');
-    if (token != null && token._cancelled) return PgQueryCancelledException();
-    return _Engine.instance.owns(handle)
-        ? PgException('the pool is closed')
-        : UnsupportedError(
-            'dox_postgres_native: a pool of another isolate can not be used '
-            'yet, open one in this isolate',
-          );
-  }
+  Object _refusal() => _closed
+      ? StateError('PgNativePool is closed')
+      : PgQueryCancelledException();
 
   /// true when the driver runs on this system.
   static bool get isAvailable => c.isSupported;
@@ -215,22 +218,24 @@ class PgNativePool {
     }
     return PgNativePool.fromHandle(
       _Engine.instance.open(
-        LoginConfig(
-          host: host,
-          port: port,
-          user: user,
-          password: password,
-          database: database,
-          // the session time zone, UTC by default
-          options: '-c TimeZone=$timeZone',
-          applicationName: applicationName,
+        PoolSettings(
+          LoginConfig(
+            host: host,
+            port: port,
+            user: user,
+            password: password,
+            database: database,
+            // the session time zone, UTC by default
+            options: '-c TimeZone=$timeZone',
+            applicationName: applicationName,
+          ),
+          max: max(1, maxConnections),
+          timeout: requestTimeout.inMicroseconds,
+          maxAge: maxConnectionAge?.inMicroseconds ?? 0,
+          idle: idleTimeout?.inMicroseconds ?? 0,
+          sslMode: sslMode,
+          rootCert: sslRootCert ?? '',
         ),
-        maxConnections,
-        requestTimeout.inMicroseconds,
-        maxConnectionAge?.inMicroseconds ?? 0,
-        idleTimeout?.inMicroseconds ?? 0,
-        sslMode,
-        sslRootCert ?? '',
       ),
     );
   }
@@ -312,11 +317,11 @@ class PgNativePool {
         ? ParsedSql.direct(sql)
         : ParsedSql.named(sql);
     List<Object?> values = parsed.bind(parameters);
-    _Pool? pool = _pool;
-    if (_closed || pool == null || (cancelToken?._cancelled ?? false)) {
-      return Future<R>.error(_refusal(cancelToken));
+    if (_closed || (cancelToken?._cancelled ?? false)) {
+      return Future<R>.error(_refusal());
     }
     if (parsed.hasZero) return Future<R>.error(_zeroByte());
+    _Pool pool = _pool;
     Completer<R> done = Completer<R>();
     _Engine.instance.query(
       pool,
@@ -401,12 +406,11 @@ class PgNativePool {
       _control<void>(_Request.isRollback, transaction);
 
   Future<T> _control<T>(int kind, int transaction) {
-    _Pool? pool = _pool;
-    if (_closed || pool == null) return Future<T>.error(_refusal(null));
+    if (_closed) return Future<T>.error(_refusal());
     Completer<T> done = Completer<T>();
     _Request request = _Request(kind, done, ParsedSql.none, false);
     if (kind == _Request.isBegin) {
-      _Engine.instance.begin(pool, request);
+      _Engine.instance.begin(_pool, request);
     } else {
       _Engine.instance.end(request, transaction);
     }
@@ -421,8 +425,7 @@ class PgNativePool {
   void close() {
     if (_closed) return;
     _closed = true;
-    _Pool? pool = _pool;
-    if (pool != null) _Engine.instance.close(pool);
+    _Engine.instance.close(handle, _pool);
   }
 }
 
@@ -1064,4 +1067,8 @@ List<Object?> debugRowValues(Map<String, dynamic> row) =>
 /// For tests only (not exported by the package): the request and transaction
 /// timeout of the pool [handle].
 void debugSetTimeout(int handle, Duration timeout) =>
-    _Engine.instance.find(handle)!.timeout = timeout.inMicroseconds;
+    _Engine.instance.find(handle).timeout = timeout.inMicroseconds;
+
+/// For tests only (not exported by the package): how many messages this
+/// isolate sent to the keeper of the pools.
+int get debugKeeperMessages => _Engine.instance.link.sent;

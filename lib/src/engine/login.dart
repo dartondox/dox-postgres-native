@@ -41,17 +41,6 @@ class LoginConfig {
   final String options;
   final String? applicationName;
 
-  /// Two configs with the same key are the same.
-  late final String key = jsonEncode(<Object?>[
-    host,
-    port,
-    user,
-    password,
-    database,
-    options,
-    applicationName,
-  ]);
-
   /// The salted password of the last SCRAM login. All connections of a pool
   /// get the same salt, and to make it takes some milliseconds.
   String _saltedFor = '';

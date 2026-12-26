@@ -255,11 +255,16 @@ void main() {
     nobody.close();
   });
 
-  test('what is not there yet says so', () async {
-    await expectLater(
-      PgNativePool.fromHandle(1).query('SELECT 1'),
-      throwsUnsupportedError,
-    );
+  test('a handle of no pool, and of a closed one', () async {
+    PgNativePool one = open(max: 1);
+    expect((await one.query('SELECT 1 AS n')).rows.single['n'], 1);
+    one.close();
+    for (int handle in <int>[1, one.handle]) {
+      Object? e = await failure(
+        PgNativePool.fromHandle(handle).query('SELECT 1'),
+      );
+      expect((e as PgException).message, 'the pool is closed');
+    }
   });
 
   test('a password that SASLprep changes', () async {

@@ -121,7 +121,7 @@ final class _Solo extends _Request {
   /// a stream: the Sync is on the way
   static const int syncing = 2;
 
-  final _Pool _pool;
+  _Pool _pool;
   final PgCancelToken? _token;
 
   /// null: a query
@@ -160,6 +160,7 @@ final class _Solo extends _Request {
       conn.cancel(this, soft);
     } else if (_pool.queue.remove(this)) {
       fail(PgQueryCancelledException());
+      _pool.settle();
     }
   }
 
@@ -248,11 +249,11 @@ final class _RowStream<R extends PgNativeResult> {
   bool _wantMore = false;
 
   void _start() {
-    _Pool? pool = _pool._pool;
-    if (_pool._closed || pool == null || (_token?._cancelled ?? false)) {
-      return fail(_pool._refusal(_token));
+    if (_pool._closed || (_token?._cancelled ?? false)) {
+      return fail(_pool._refusal());
     }
     if (_sql.hasZero) return fail(PgNativePool._zeroByte());
+    _Pool pool = _pool._pool;
     _Solo request = _request = _Solo(
       null,
       _sql,

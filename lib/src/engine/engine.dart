@@ -1,61 +1,81 @@
 part of '../pool.dart';
 
-/// A pool of connections of this isolate.
+/// What this isolate has of a pool: its connections and the requests that wait.
+/// The keeper has the pool itself, and gives the slots.
 final class _Pool {
-  _Pool(
-    this.handle,
-    this.key,
-    this.config,
-    this.max,
-    this.timeout,
-    this.maxAge,
-    this.idle,
-    this.ssl,
-  ) : retires = maxAge != 0 || idle != 0;
+  /// The pool [handle] of another isolate, until the keeper says its settings.
+  _Pool(this.handle);
 
-  final int handle;
+  /// Of the last open in this isolate, when [users] is not 0.
+  int handle;
 
-  /// the settings: the same ones share a pool
-  final String key;
-  final LoginConfig config;
+  /// the number that the keeper gave it, 0 before its answer
+  int id = 0;
 
-  /// the most connections
-  final int max;
+  /// The object that this isolate had for the same pool already: the keeper
+  /// said that this one is no other.
+  _Pool? same;
+
+  // the settings, see [use]
+  PoolSettings? settings;
+  LoginConfig get config => settings!.config;
+
+  /// the most connections of all isolates
+  int max = 1;
 
   /// the longest wait of a request, in microseconds
-  int timeout;
+  int timeout = const Duration(seconds: 300).inMicroseconds;
 
   /// The most time of a connection, and the most time that it can be free, in
   /// microseconds. 0: no limit.
-  final int maxAge;
-  final int idle;
-  final bool retires;
+  int maxAge = 0;
+  int idle = 0;
+  bool retires = false;
 
   /// null: plain text
-  final _Ssl? ssl;
+  _Ssl? ssl;
 
-  /// how many [PgNativePool.open] calls use it
+  /// how many [PgNativePool.open] calls of this isolate use it
   int users = 0;
   bool closed = false;
+
+  /// why it is closed
+  Object refusal = PgException('the pool is closed');
 
   final List<_Conn> conns = <_Conn>[];
 
   /// the requests that no connection can take now
   final Queue<_Request> queue = Queue<_Request>();
 
+  /// The slots that the keeper still owes. With [full], it has none now.
+  int asked = 0;
+  bool full = false;
+
+  /// in the list of pools that ask at the end of the batch
+  bool asking = false;
+
+  /// The closed handles that the keeper does not know of yet, see [leave].
+  List<int> _leaving = <int>[];
+
   /// Counts the schema changes, see [_Conn._keyOf].
   int schema = 0;
 
-  /// The lookup of the host. Null before the first one, and after a connect
-  /// that failed: the address can be another one now.
-  Future<List<InternetAddress>>? addresses;
+  void use(PoolSettings settings, _Ssl? ssl) {
+    this.settings = settings;
+    this.ssl = ssl;
+    max = settings.max;
+    timeout = settings.timeout;
+    maxAge = settings.maxAge;
+    idle = settings.idle;
+    retires = maxAge != 0 || idle != 0;
+  }
 
   /// The connection for a new request, or null when it must wait. This is
-  /// the only place that picks or opens one. [alone]: a transaction starts, or
-  /// the request is a [_Solo] one: it can not share a connection.
+  /// the only place that picks one. [alone]: a transaction starts, or the
+  /// request is a [_Solo] one: it can not share a connection.
   ///
-  /// An idle one, else a new one while there is room, else the one with the
-  /// fewest requests.
+  /// An idle one, else a new one while the keeper has slots (the request
+  /// waits for it), else the one with the fewest requests.
   _Conn? pick(bool alone) {
     _Conn? best;
     int least = 0;
@@ -69,20 +89,15 @@ final class _Pool {
         least = load;
       }
     }
-    if (conns.length < max) {
-      _Conn conn = _Conn(this);
-      conns.add(conn);
-      scheduleMicrotask(conn.open);
-      return conn;
-    }
-    return alone ? null : best;
+    return alone || !full && conns.length < max ? null : best;
   }
 
-  /// After a connection got free or closed: the requests that wait go on.
+  /// After a change of the connections, the slots or the queue: the requests
+  /// that wait go on.
   void settle() {
     if (closed) {
       while (queue.isNotEmpty) {
-        queue.removeFirst().fail(PgException('the pool is closed'));
+        queue.removeFirst().fail(refusal);
       }
       for (_Conn conn in conns.toList()) {
         if (conn.load == 0 && conn.tx == 0) conn.close();
@@ -90,13 +105,67 @@ final class _Pool {
       return;
     }
     while (queue.isNotEmpty) {
-      bool begin = queue.first.kind == _Request.isBegin;
-      _Conn? conn = pick(begin || queue.first is _Solo);
-      if (conn == null) return;
-      _Request request = queue.removeFirst();
-      if (begin) _Engine.instance.start(conn, request);
-      conn.add(request);
+      _Request first = queue.first;
+      _Conn? conn = pick(first.kind == _Request.isBegin || first is _Solo);
+      if (conn == null) {
+        _Engine.instance.ask(this);
+        break;
+      }
+      give(conn);
     }
+    if (_leaving.isNotEmpty) leave();
+  }
+
+  /// The next request goes to [conn].
+  void give(_Conn conn) {
+    _Request request = queue.removeFirst();
+    if (request.kind == _Request.isBegin) {
+      _Engine.instance.start(conn, request);
+    }
+    conn.add(request);
+  }
+
+  /// A request waits, or every connection has work.
+  bool get wantsMore {
+    if (queue.isNotEmpty) return true;
+    for (_Conn conn in conns) {
+      if (conn.load == 0 && conn.tx == 0) return false;
+    }
+    return conns.isNotEmpty;
+  }
+
+  /// Tells the keeper of the closes. A request that came before a close still
+  /// gets its new connection, so the close waits for the slots on the way.
+  void leave([int? handle]) {
+    if (handle != null) _leaving.add(handle);
+    if (queue.isNotEmpty && !full && !closed) return;
+    List<int> handles = _leaving;
+    _leaving = <int>[];
+    for (int handle in handles) {
+      _Engine.instance.link.post(Say.close, <Object>[handle]);
+    }
+  }
+
+  /// No request any more, only the running ones finish.
+  void shut([Object? why]) {
+    closed = true;
+    asked = 0;
+    if (why != null) refusal = why;
+    settle();
+  }
+
+  /// This isolate has [known] for the same pool. No slot was asked for this
+  /// one yet, so it has only requests.
+  void merge(_Pool known) {
+    same = known;
+    known.users += users;
+    for (_Request request in queue) {
+      if (request is _Solo) request._pool = known;
+      _Engine.instance.dueAt(request.at + known.timeout);
+    }
+    known.queue.addAll(queue);
+    queue.clear();
+    known._leaving.addAll(_leaving);
   }
 
   /// The error of a request with no answer within [timeout].
@@ -126,7 +195,12 @@ final class _Engine {
   /// the open sockets
   final Map<int, _Conn> conns = <int, _Conn>{};
 
+  late final _Link link = _Link(this);
+
+  /// by handle
   final Map<int, _Pool> _pools = <int, _Pool>{};
+
+  /// the ones that this isolate opened, by their settings
   final Map<String, _Pool> _byKey = <String, _Pool>{};
 
   /// the connections of the open transactions, by id
@@ -134,12 +208,12 @@ final class _Engine {
 
   /// The high bits of the pool and transaction ids of this isolate: an id
   /// of another isolate must not hit one of this one.
-  final int _tag = 1 + Random.secure().nextInt(0x3fffffff);
+  final int tag = 1 + Random.secure().nextInt(0x3fffffff);
   int _lastId = 0;
 
-  int _newId() => _tag << 32 | (_lastId = (_lastId + 1) & 0xffffffff);
+  int _newId() => tag << 32 | (_lastId = (_lastId + 1) & 0xffffffff);
 
-  bool owns(int id) => id >> 32 == _tag;
+  bool owns(int id) => id >> 32 == tag;
 
   /// All connections read into this buffer. The rows are made from it before
   /// the next read, and nothing keeps a view of it.
@@ -154,45 +228,84 @@ final class _Engine {
 
   // ---- pools ----
 
-  _Pool? find(int handle) => _pools[handle];
+  /// The pool of another isolate asks the keeper at its first request.
+  _Pool find(int handle) => _pools[handle] ??= _Pool(handle);
 
-  int open(
-    LoginConfig config,
-    int max,
-    int timeout,
-    int maxAge,
-    int idle,
-    String sslMode,
-    String rootCert,
-  ) {
-    if (max < 1) max = 1;
-    String key =
-        '$max $timeout $maxAge $idle $sslMode ${jsonEncode(rootCert)} '
-        '${config.key}';
+  int open(PoolSettings settings) {
+    String key = settings.key;
     _Pool? pool = _byKey[key];
     if (pool == null) {
-      pool = _byKey[key] = _Pool(
-        _newId(),
-        key,
-        config,
-        max,
-        timeout,
-        maxAge,
-        idle,
-        sslMode == 'disable' ? null : _Ssl(config, sslMode, rootCert),
-      );
-      _pools[pool.handle] = pool;
+      pool = _Pool(_newId())..use(settings, _Ssl.of(settings));
+      link.start();
+      _byKey[key] = _pools[pool.handle] = pool;
+      link.asked[pool.handle] = pool;
     }
+    link.post(Say.open, <Object>[pool.handle, key]);
     pool.users++;
     return pool.handle;
   }
 
-  void close(_Pool pool) {
-    if (pool.closed || --pool.users > 0) return;
-    pool.closed = true;
-    _pools.remove(pool.handle);
-    _byKey.remove(pool.key);
-    pool.settle();
+  void close(int handle, _Pool pool) {
+    if (pool.closed) return;
+    if (pool.users > 0 && handle == pool.handle && --pool.users == 0) {
+      // the next open with these settings is another pool, or gets this one
+      // with a new handle when other isolates have it
+      _pools.remove(handle);
+      _byKey.remove(pool.settings!.key);
+    }
+    pool.leave(handle);
+  }
+
+  /// The keeper knows [pool] by the number [id] now.
+  void known(int handle, _Pool pool, int id) {
+    _Pool? old = link.pools[id];
+    if (old == null) {
+      pool.id = id;
+      link.pools[id] = old = pool;
+    } else if (!identical(old, pool)) {
+      pool.merge(old);
+      if (identical(_pools[handle], pool)) _pools[handle] = old;
+      String key = old.settings!.key;
+      if (identical(_byKey[key], pool)) {
+        _byKey[key] = old;
+        old.handle = handle;
+      }
+    }
+    old.settle();
+  }
+
+  /// [pool] is closed for all isolates.
+  void drop(_Pool pool, [Object? why]) {
+    _pools.removeWhere((int _, _Pool other) => identical(other, pool));
+    _byKey.removeWhere((String _, _Pool other) => identical(other, pool));
+    pool.shut(why);
+  }
+
+  /// the pools that ask for slots at the end of this batch
+  final List<_Pool> _asking = <_Pool>[];
+
+  /// The first request of [pool] waits, and it can have more connections.
+  void ask(_Pool pool) {
+    if (pool.asking || pool.id == 0) return;
+    if (pool.conns.length + pool.asked >= pool.max) return;
+    pool.asking = true;
+    _asking.add(pool);
+    _flushLater();
+  }
+
+  /// Puts [request] in the queue of [pool]. False: it is refused.
+  bool _wait(_Pool pool, _Request request) {
+    if (pool.id == 0 && !link.asked.containsKey(pool.handle)) {
+      try {
+        link.join(pool);
+      } on Object catch (e) {
+        request.refuse(e);
+        return false;
+      }
+    }
+    pool.queue.add(request);
+    ask(pool);
+    return true;
   }
 
   // ---- requests ----
@@ -227,7 +340,7 @@ final class _Engine {
       conn = _txs[transaction];
       if (conn == null) return _noTx(request, transaction);
     } else if (pool.closed) {
-      return request.refuse(PgException('the pool is closed'));
+      return request.refuse(pool.refusal);
     } else if (pool.queue.isEmpty) {
       conn = pool.pick(request is _Solo);
     }
@@ -240,20 +353,18 @@ final class _Engine {
       request.tail = _scratch._out.sublist(0, _scratch._len);
       if (conn != null) {
         conn.add(request);
-      } else {
-        pool.queue.add(request);
+      } else if (!_wait(pool, request)) {
+        return;
       }
     }
     _count(request, conn?.pool ?? pool);
   }
 
   void begin(_Pool pool, _Request request) {
-    if (pool.closed) {
-      return request.refuse(PgException('the pool is closed'));
-    }
+    if (pool.closed) return request.refuse(pool.refusal);
     _Conn? conn = pool.queue.isEmpty ? pool.pick(true) : null;
     if (conn == null) {
-      pool.queue.add(request);
+      if (!_wait(pool, request)) return;
     } else {
       start(conn, request);
       conn.add(request);
@@ -306,6 +417,10 @@ final class _Engine {
     if (conn.dirty) return;
     conn.dirty = true;
     _dirty.add(conn);
+    _flushLater();
+  }
+
+  void _flushLater() {
     if (_flushQueued || _running) return;
     _flushQueued = true;
     now = Timeline.now;
@@ -326,6 +441,15 @@ final class _Engine {
       conn.flush();
     }
     _dirty.clear();
+    for (_Pool pool in _asking) {
+      pool.asking = false;
+      int count =
+          min(pool.queue.length, pool.max - pool.conns.length) - pool.asked;
+      if (count <= 0 || pool.closed) continue;
+      pool.asked += count;
+      link.send(Say.want, <Object>[pool.id, count]);
+    }
+    _asking.clear();
   }
 
   // ---- the loop ----
@@ -404,6 +528,8 @@ final class _Engine {
     now = Timeline.now;
     Set<_Pool> pools = <_Pool>{
       ..._pools.values,
+      ...link.pools.values,
+      ...link.asked.values,
       // a closed pool finishes its requests
       for (_Conn conn in conns.values) conn.pool,
     };
@@ -419,6 +545,7 @@ final class _Engine {
           break;
         }
         pool.queue.removeFirst().fail(pool.timedOut());
+        if (pool.queue.isEmpty) pool.settle();
       }
     }
     if (next != _never) dueAt(next);

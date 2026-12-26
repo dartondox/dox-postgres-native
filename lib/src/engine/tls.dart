@@ -6,6 +6,12 @@ typedef _ServerName = ({Uint8List name, bool ip});
 
 /// How the connections of a pool use TLS.
 final class _Ssl {
+  /// Null for plain text. Throws [PgException] when it can not use the file of
+  /// the certificates.
+  static _Ssl? of(PoolSettings settings) => settings.sslMode == 'disable'
+      ? null
+      : _Ssl(settings.config, settings.sslMode, settings.rootCert);
+
   /// Throws [PgException] when it can not use the file [rootCert].
   _Ssl(LoginConfig config, this._mode, String rootCert)
     : name = _nameOf(config.host) {
@@ -315,9 +321,14 @@ abstract final class _CancelRequest {
 
   /// Done when the server closed the socket: then the query got the cancel.
   /// Also done when it could not be sent. [key]: process id and secret.
-  static Future<void> send(InternetAddress address, int port, Uint8List key) =>
-      // not in the zone of the app
-      Zone.root.run(() => _send(address, port, key));
+  /// [to]: see [_Conn._address].
+  static Future<void> send(Object to, int port, Uint8List key) {
+    InternetAddress address = to is Uint8List
+        ? InternetAddress.fromRawAddress(to)
+        : InternetAddress('$to', type: InternetAddressType.unix);
+    // not in the zone of the app
+    return Zone.root.run(() => _send(address, port, key));
+  }
 
   static Future<void> _send(
     InternetAddress address,

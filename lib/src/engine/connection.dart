@@ -54,7 +54,12 @@ final class _Broken implements Exception {
 /// A [_Solo] request is never pipelined with another one: it waits until the
 /// ones before it are done, and the ones after it wait for its end.
 final class _Conn extends _ParamWriter {
-  _Conn(this.pool) : _login = Login(pool.config);
+  _Conn(this.pool, this.slot)
+    : _login = Login(pool.config),
+      _born = Timeline.now {
+    _until = _born + _connectTime;
+    _Engine.instance.dueAt(_until);
+  }
 
   // The steps, in their order. [asking]: the server says if it has TLS.
   static const int dialing = 0;
@@ -80,15 +85,25 @@ final class _Conn extends _ParamWriter {
   final Login _login;
   int state = dialing;
 
-  /// connect and login must be done by then, set in [open]
-  int _until = _Engine._never;
+  /// Its number at the keeper, 0 when the keeper took it back. The keeper owns
+  /// the socket: this isolate only uses it, and never closes it.
+  int slot;
 
+  /// connect and login must be done by then
+  late final int _until;
+
+  /// -1: none now
   int _fd = -1;
 
   /// see [Poller.newUse]
   int use = 0;
-  List<InternetAddress> _addresses = const <InternetAddress>[];
-  int _address = 0;
+
+  /// Where the socket goes: the bytes of an IP address, or the path of a Unix
+  /// socket.
+  Object _address = '';
+
+  /// the host can have another address by now
+  bool _stale = false;
 
   /// null: plain text
   _Secure? _tls;
@@ -106,8 +121,7 @@ final class _Conn extends _ParamWriter {
   /// timeout.
   int _last = 0;
 
-  /// when it was ready
-  int _born = 0;
+  final int _born;
 
   /// Over the greatest age: it takes no new request, and closes when it is free.
   bool _old = false;
@@ -158,83 +172,22 @@ final class _Conn extends _ParamWriter {
 
   // ---- connect ----
 
-  Future<void> open() async {
-    // the pool can be closed already
-    if (state != dialing) return;
-    LoginConfig config = pool.config;
-    _born = Timeline.now;
-    _until = Timeline.now + _connectTime;
-    _Engine.instance.dueAt(_until);
-    if (config.host.startsWith('/')) {
-      if (c.isWindows) {
-        return lost(
-          PgException(
-            'dox_postgres_native: Unix sockets do not work on this platform',
-          ),
-        );
-      }
-      _addresses = <InternetAddress>[
-        InternetAddress(
-          '${config.host}/.s.PGSQL.${config.port}',
-          type: InternetAddressType.unix,
-        ),
-      ];
-      return _dial('no address');
-    }
-    try {
-      InternetAddress? address = InternetAddress.tryParse(config.host);
-      _addresses = address != null
-          ? <InternetAddress>[address]
-          : await (pool.addresses ??= InternetAddress.lookup(config.host));
-    } on Object catch (e) {
-      pool.addresses = null;
-      return lost(config.error(e));
-    }
-    if (state == dialing) _dial('no address');
-  }
-
-  /// Starts a connect to the next address. [why]: what the last one said.
-  void _dial(String why) {
+  /// The connect of the socket [fd] to [address] is on the way.
+  void dial(int fd, Object address) {
     _Engine engine = _Engine.instance;
-    while (_address < _addresses.length) {
-      InternetAddress address = _addresses[_address++];
-      bool unix = address.type == InternetAddressType.unix;
-      int fd = unix
-          ? c.streamSocket(c.afUnix)
-          : c.dialSocket(address.rawAddress);
-      if (fd < 0) {
-        why = c.errorText(c.callError());
-        continue;
-      }
-      if (unix) {
-        int error = c.connectTo(fd, _unixName(address.address));
-        if (error != 0) {
-          why = c.errorText(error);
-          c.closeSocket(fd);
-          continue;
-        }
-      } else if (!c.connect(fd, address.rawAddress, pool.config.port)) {
-        why = 'can not connect to ${address.address}';
-        c.closeSocket(fd);
-        continue;
-      }
-      _fd = fd;
-      use = engine.poller.newUse();
-      engine.conns[fd] = this;
-      engine.poller.set(fd, c.epollOut, add: true, use: use);
-      return engine.watch();
-    }
-    // the name can have another address by now
-    pool.addresses = null;
-    lost(pool.config.error(why));
+    _fd = fd;
+    _address = address;
+    use = engine.poller.newUse();
+    engine.conns[fd] = this;
+    engine.poller.set(fd, c.epollOut, add: true, use: use);
+    engine.watch();
   }
 
-  /// The `struct sockaddr_un` of [path]. The OS says when it is too long.
-  static Uint8List _unixName(String path) {
-    Uint8List bytes = utf8.encode(path);
-    Uint8List out = Uint8List(bytes.length + 3)..setAll(2, bytes);
-    c.setFamily(ByteData.sublistView(out), c.afUnix, min(out.length, 255));
-    return out;
+  /// Gives the socket back for one to the next address, or with [same] to the
+  /// same one. [why]: what this one said.
+  void _redial(String why, {bool same = false}) {
+    _leaveSocket();
+    _Engine.instance.link.send(Say.redial, <Object>[slot, why, same]);
   }
 
   void _dialed(int events) {
@@ -242,8 +195,7 @@ final class _Conn extends _ParamWriter {
     int up = error != 0 ? -1 : c.dialState(_fd, events);
     if (up == 0) return;
     if (up < 0) {
-      _closeSocket();
-      return _dial(error != 0 ? c.errorText(error) : 'the connect failed');
+      return _redial(error != 0 ? c.errorText(error) : 'the connect failed');
     }
     _Engine.instance.poller.set(_fd, c.epollIn, use: use);
     // no TLS on a Unix socket
@@ -359,12 +311,10 @@ final class _Conn extends _ParamWriter {
   void _refused(int error) {
     if (!_learned && pool.ssl!.learn(error, _tls!.tls.certificate)) {
       _learned = true;
-      _closeSocket();
       _reset();
       _blocked = false;
       state = dialing;
-      _address--;
-      return _dial('no address');
+      return _redial('no address', same: true);
     }
     lost(pool.config.tlsError(_Ssl.why(error, 'bad certificate ($error)')));
   }
@@ -476,7 +426,7 @@ final class _Conn extends _ParamWriter {
   Future<void> _stop() {
     Uint8List? key = _key;
     if (key == null) return Future<void>.value();
-    return _CancelRequest.send(_addresses[_address - 1], pool.config.port, key);
+    return _CancelRequest.send(_address, pool.config.port, key);
   }
 
   void _cancelSent(void _) {
@@ -1126,7 +1076,7 @@ final class _Conn extends _ParamWriter {
     int now = engine.now;
     if (state != ready) {
       if (now < _until) return _until;
-      pool.addresses = null;
+      _stale = true;
       lost(pool.config.error('connection timed out'));
       return _Engine._never;
     }
@@ -1199,7 +1149,7 @@ final class _Conn extends _ParamWriter {
 
   void close() {
     state = closed;
-    _closeSocket();
+    _leaveSocket();
     pool.conns.remove(this);
     _Engine.instance.forget(this);
     _head = _newest = null;
@@ -1207,13 +1157,15 @@ final class _Conn extends _ParamWriter {
     _solo = null;
     _held = _own = null;
     load = 0;
+    if (slot != 0) _Engine.instance.link.lost(this, _stale);
   }
 
-  void _closeSocket() {
+  /// Nothing here uses the socket after this. Only then the keeper gets it
+  /// back: it closes it, and another one can have its number at once.
+  void _leaveSocket() {
     if (_fd < 0) return;
-    _Engine.instance.poller.remove(_fd);
+    _Engine.instance.poller.ignore(_fd);
     _Engine.instance.conns.remove(_fd);
-    c.closeSocket(_fd);
     _fd = -1;
     _tls?.tls.close();
     _tls = null;
