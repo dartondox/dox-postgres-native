@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dox_postgres_native/dox_postgres_native.dart';
 import 'package:test/test.dart';
+
+import 'fake_server.dart';
 
 // Postgres like in CI, with SCRAM. DB_PORT=5472 dart test, for another port.
 String host = Platform.environment['DB_HOST'] ?? 'localhost';
@@ -442,5 +445,46 @@ void main() {
     expect('${await failure(ask())}', contains('bad message'));
     fake.close();
     await server.close();
+  });
+  test('a server that is ready before the end of the login', () async {
+    List<int> ask(int code, [List<int> rest = const <int>[]]) =>
+        FakeServer.message('R', <int>[0, 0, 0, code, ...rest]);
+    List<int> scram = ask(10, 'SCRAM-SHA-256\x00\x00'.codeUnits);
+    // what the server says before it is ready. Null: a good SCRAM challenge.
+    Map<String, List<List<int>?>> servers = <String, List<List<int>?>>{
+      'trust': <List<int>?>[],
+      'password': <List<int>?>[ask(3)],
+      'md5': <List<int>?>[
+        ask(5, const <int>[1, 2, 3, 4]),
+      ],
+      'SCRAM with no challenge': <List<int>?>[scram],
+      'SCRAM with no signature': <List<int>?>[scram, null],
+    };
+    for (MapEntry<String, List<List<int>?>> e in servers.entries) {
+      List<List<int>?> steps = e.value;
+      String got = '';
+      FakeServer fake = await FakeServer.start((
+        Socket client,
+        int number,
+        int step,
+        Uint8List b,
+      ) {
+        String text = latin1.decode(b);
+        got += text;
+        if (step >= steps.length) return client.add(FakeServer.idle);
+        String nonce = text.substring(text.indexOf('r=') + 2);
+        client.add(
+          steps[step] ?? ask(11, 'r=${nonce}x,s=AAAA,i=4096'.codeUnits),
+        );
+      });
+      PgNativePool pool = open(max: 1, at: fake.port);
+      Object? error = await failure(
+        pool.query("SELECT 'private'").timeout(const Duration(seconds: 5)),
+      );
+      expect('$error', contains('out of order'), reason: e.key);
+      expect(got, isNot(contains('private')), reason: e.key);
+      pool.close();
+      await fake.stop();
+    }
   });
 }

@@ -226,6 +226,7 @@ final class _Conn extends _ParamWriter {
     this.state = ready;
     _update();
     if (pool.maxAge != 0) engine.dueAt(_born + pool.maxAge);
+    if (pool.idle != 0) engine.dueAt(_last + pool.idle);
     engine.poller.set(fd, c.epollIn, add: true, use: use);
     engine.watch();
   }
@@ -872,6 +873,8 @@ final class _Conn extends _ParamWriter {
         }
       }
     }
+    // [isFree] needs it now: a part of a message must stay with this isolate
+    _heldLen = end - _at;
     if (pool.retires && load == 0 && tx == 0) _rest();
     if (pool.queue.isNotEmpty || pool.closed) pool.settle();
     if (pool.tight && load == 0 && tx == 0) pool.release();
@@ -916,6 +919,7 @@ final class _Conn extends _ParamWriter {
           Uint8List key = _key = b.sublist(at + 5, next);
           _Engine.instance.link.send(Say.key, <Object>[slot, key]);
         case 0x5a: // Z
+          if (!_login.isDone) throw _Broken(_login.outOfOrder());
           state = ready;
           _last = _Engine.instance.now;
           if (pool.maxAge != 0) _Engine.instance.dueAt(_born + pool.maxAge);

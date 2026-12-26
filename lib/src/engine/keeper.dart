@@ -29,6 +29,7 @@ import 'dart:typed_data';
 import 'package:dox_io/libc.dart' as c;
 import 'package:dox_io/tls.dart';
 import 'package:dox_postgres_native/src/engine/cancel.dart';
+import 'package:dox_postgres_native/src/engine/hosts.dart';
 import 'package:dox_postgres_native/src/engine/login.dart';
 import 'package:dox_postgres_native/src/engine/share.dart';
 import 'package:dox_postgres_native/src/engine/ssl.dart';
@@ -473,9 +474,7 @@ final class _Pool {
   /// open.
   final Queue<int> oldHandles = Queue<int>();
 
-  /// The lookup of the host. Null before the first one, and after a connect
-  /// that failed: the address can be another one now.
-  Future<List<InternetAddress>>? addresses;
+  late final Hosts hosts = Hosts(() => Keeper._lookup(settings.config));
 
   /// null before the first connection with TLS
   Ssl? ssl;
@@ -524,8 +523,17 @@ final class Keeper {
     Pointer<Int64>.fromAddress(start.$1).value = found;
   }
 
-  /// A message of another form does nothing.
   void _onMessage(Object? message) {
+    try {
+      _handle(message);
+    } on Object {
+      // The pools of the others go on. What has a slot frees it itself: see
+      // [_give], [_park], [_leave] and [_dial].
+    }
+  }
+
+  /// A message of another form does nothing.
+  void _handle(Object? message) {
     switch (message) {
       case [Say.hello, int id, int tag, SendPort port]:
         _hello(_Link(id, tag, port));
@@ -564,7 +572,7 @@ final class Keeper {
         _Slot? known = _links[id]?.slots[slot];
         if (known == null) return;
         _LinkSeat seat = known.seat!;
-        if (stale) seat.pool.addresses = null;
+        if (stale) seat.pool.hosts.stale();
         // it would fail again, and again: the next one is for a request
         if (young) seat.greedy = false;
         young ? _free(known) : _leave(known, running: running);
@@ -777,20 +785,27 @@ final class Keeper {
       ..id = id
       ..seat = seat;
     link.slots[id] = slot;
-    link.port.send(<Object?>[
-      Say.take,
-      pool.id,
-      id,
-      slot.fd,
-      slot.address,
-      // the link before closed its loan, see [Say.give]
-      slot.tls?.lend() ?? 0,
-      slot.key,
-      slot.born,
-      slot.last,
-      slot.state,
-    ]);
-    slot.state = null;
+    try {
+      link.port.send(<Object?>[
+        Say.take,
+        pool.id,
+        id,
+        slot.fd,
+        slot.address,
+        // the link before closed its loan, see [Say.give]
+        slot.tls?.lend() ?? 0,
+        slot.key,
+        slot.born,
+        slot.last,
+        slot.state,
+      ]);
+      slot.state = null;
+    } on Object {
+      // the link waits for one: a new connection takes the place
+      _free(slot);
+      seat.held++;
+      _give(pool, seat, null);
+    }
   }
 
   /// Nothing came on the socket since its link gave it: it is open, and the
@@ -869,8 +884,8 @@ final class Keeper {
     if (slot.gone) return;
     slot.gone = true;
     _detach(slot);
-    _closeSocket(slot);
     slot.pool.open--;
+    _closeSocket(slot);
   }
 
   /// Nobody else uses the [Tls] object and the socket now.
@@ -898,10 +913,15 @@ final class Keeper {
   void _leave(_Slot slot, {bool running = false}) {
     _detach(slot);
     // an error: the connect did not end, or the connection is broken
-    if (slot.fd < 0 || c.shutdownWrite(slot.fd) != 0 || _isEnded(slot.fd)) {
-      return _free(slot);
+    bool ended = true;
+    try {
+      ended = slot.fd < 0 || c.shutdownWrite(slot.fd) != 0 || _isEnded(slot.fd);
+    } on Object {
+      // broken too
     }
-    _waitForEnd(slot, running ? Duration.zero : _graceTime);
+    ended
+        ? _free(slot)
+        : _waitForEnd(slot, running ? Duration.zero : _graceTime);
   }
 
   // ponytail: looks each 2 ms. After 5 s with no answer of the server the place
@@ -910,16 +930,20 @@ final class Keeper {
     Uint8List? key = slot.key;
     bool cancelling = key == null;
     Stopwatch time = Stopwatch()..start();
-    while (time.elapsed < _leaveTime) {
-      await Future<void>.delayed(_leaveStep);
-      if (_isEnded(slot.fd)) break;
-      if (cancelling || time.elapsed < cancelAt) continue;
-      cancelling = true;
-      int port = slot.pool.settings.config.port;
-      CancelRequest.send(slot.address, port, key!).whenComplete(() {
-        cancelling = false;
-        cancelAt = time.elapsed + _cancelAgain;
-      }).ignore();
+    try {
+      while (time.elapsed < _leaveTime) {
+        await Future<void>.delayed(_leaveStep);
+        if (_isEnded(slot.fd)) break;
+        if (cancelling || time.elapsed < cancelAt) continue;
+        cancelling = true;
+        int port = slot.pool.settings.config.port;
+        CancelRequest.send(slot.address, port, key!).whenComplete(() {
+          cancelling = false;
+          cancelAt = time.elapsed + _cancelAgain;
+        }).ignore();
+      }
+    } on Object {
+      // the place must not stay taken
     }
     _free(slot);
     _balance(slot.pool);
@@ -944,7 +968,7 @@ final class Keeper {
     _Pool pool = slot.pool;
     String why = 'no address';
     try {
-      slot.addresses = await (pool.addresses ??= _lookup(pool.settings.config));
+      slot.addresses = await pool.hosts.get();
     } on TimeoutException {
       why = 'connection timed out';
     } on Object catch (e) {
@@ -983,6 +1007,14 @@ final class Keeper {
   /// Starts a connect to the next address, and lends the socket to the link,
   /// which waits for the end of the connect. [why]: what the last one said.
   void _dial(_Slot slot, String why, bool first) {
+    try {
+      _dialNext(slot, why, first);
+    } on Object catch (e) {
+      if (!slot.gone) _fail(slot, slot.pool.settings.config.error(e));
+    }
+  }
+
+  void _dialNext(_Slot slot, String why, bool first) {
     _LinkSeat seat = slot.seat!;
     _Pool pool = seat.pool;
     LoginConfig config = pool.settings.config;
@@ -1031,7 +1063,7 @@ final class Keeper {
       );
     }
     // the name can have another address by now
-    pool.addresses = null;
+    pool.hosts.stale();
     _fail(slot, config.error(why));
   }
 

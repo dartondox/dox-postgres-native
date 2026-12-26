@@ -95,6 +95,10 @@ class Login {
   static const int _done = 3;
   int _step = _none;
 
+  /// The server said AuthenticationOk. Only then it can be ready.
+  bool get isDone => _isDone;
+  bool _isDone = false;
+
   String _nonce = '';
   List<int> _serverSignature = const <int>[];
 
@@ -131,7 +135,8 @@ class Login {
       case 0:
         // a server that skips the end of SCRAM did not prove that it knows
         // the password
-        if (_step != _none && _step != _done) throw _outOfOrder();
+        if (_step != _none && _step != _done) throw outOfOrder();
+        _isDone = true;
         return null;
       case 3:
         return _password(utf8.encode(_config.password));
@@ -150,7 +155,8 @@ class Login {
     }
   }
 
-  PgException _outOfOrder() => _config.error('SASL out of order');
+  /// A message that the server can not send at this step.
+  PgException outOfOrder() => _config.error('SASL out of order');
 
   Uint8List _password(List<int> text) => _framed(0x70, <int>[...text, 0]); // p
 
@@ -161,7 +167,7 @@ class Login {
   }
 
   Uint8List _scramStart(Uint8List data) {
-    if (_step != _none) throw _outOfOrder();
+    if (_step != _none) throw outOfOrder();
     List<String> methods = utf8
         .decode(data, allowMalformed: true)
         .split('\x00');
@@ -189,7 +195,7 @@ class Login {
   String get _firstBare => 'n=,r=$_nonce';
 
   Uint8List _scramProof(Uint8List data) {
-    if (_step != _first) throw _outOfOrder();
+    if (_step != _first) throw outOfOrder();
     _step = _last;
     String challenge = utf8.decode(data, allowMalformed: true);
     Map<String, String> fields = _fields(challenge);
@@ -216,7 +222,7 @@ class Login {
   }
 
   void _scramEnd(Uint8List data) {
-    if (_step != _last) throw _outOfOrder();
+    if (_step != _last) throw outOfOrder();
     Map<String, String> fields = _fields(
       utf8.decode(data, allowMalformed: true),
     );

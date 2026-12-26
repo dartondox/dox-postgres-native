@@ -7,11 +7,13 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dox_postgres_native/dox_postgres_native.dart';
+import 'package:dox_postgres_native/src/engine/hosts.dart';
 import 'package:dox_postgres_native/src/engine/keeper.dart';
 import 'package:dox_postgres_native/src/engine/login.dart';
 import 'package:dox_postgres_native/src/pool.dart' show debugKeeperMessages;
 import 'package:test/test.dart';
 
+import 'fake_server.dart';
 import 'tls_server.dart';
 
 // Postgres like in CI. DB_PORT=5472 dart test, for another port.
@@ -368,6 +370,129 @@ void _keeper() {
     to.send(<Object>[Say.exit, me]);
     await answers.cancel();
     await clients.cancel();
+  });
+
+  test(
+    'a connection that moved for nothing closes after its idle time',
+    () async {
+      String app = 'dpg_idle_$pid';
+      PgNativePool pool = PgNativePool.open(
+        host: host,
+        port: port,
+        user: 'postgres',
+        password: 'postgres',
+        database: 'postgres',
+        maxConnections: 1,
+        applicationName: app,
+        idleTimeout: const Duration(milliseconds: 600),
+      );
+      await pool.query('SELECT 1');
+      ReceivePort fromChild = ReceivePort();
+      StreamIterator<Object?> msgs = StreamIterator<Object?>(fromChild);
+      await Isolate.spawn(_runner, <Object>[pool.handle, fromChild.sendPort]);
+      await msgs.moveNext();
+      SendPort toChild = msgs.current as SendPort;
+      // it has the connection until this isolate has nothing due any more
+      for (int i = 0; i < 8; i++) {
+        toChild.send(<Object?>['SELECT 1', null]);
+        await msgs.moveNext();
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+      }
+      // it comes here, but its request left
+      PgCancelToken token = PgCancelToken();
+      Future<void> cancelled = expectLater(
+        pool.query('SELECT 1', cancelToken: token),
+        throwsA(isA<PgQueryCancelledException>()),
+      );
+      await Future<void>.delayed(Duration.zero);
+      token.cancel();
+      await cancelled;
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(await count(app), 1);
+      await Future<void>.delayed(const Duration(milliseconds: 1000));
+      expect(await count(app), 0);
+      toChild.send(null);
+      await msgs.cancel();
+      pool.close();
+    },
+  );
+
+  test('the last good addresses stay while no lookup works', () async {
+    List<InternetAddress> good = <InternetAddress>[
+      InternetAddress.loopbackIPv4,
+    ];
+    List<InternetAddress> other = <InternetAddress>[
+      InternetAddress.loopbackIPv6,
+    ];
+    List<InternetAddress>? answer;
+    int lookups = 0;
+    Hosts hosts = Hosts(() async {
+      lookups++;
+      return answer ?? (throw const SocketException('no DNS'));
+    });
+    await expectLater(hosts.get(), throwsA(isA<SocketException>()));
+    hosts.stale();
+    answer = good;
+    expect(await hosts.get(), good);
+    answer = null;
+    expect(await hosts.get(), good);
+    expect(lookups, 2);
+    hosts.stale();
+    expect(await hosts.get(), good);
+    expect(await hosts.get(), good);
+    expect(lookups, 3, reason: 'one for each connect that failed');
+    hosts.stale();
+    answer = other;
+    expect(await hosts.get(), other);
+  });
+
+  test('a connection with a part of a message does not move', () async {
+    List<int> status = FakeServer.message(
+      'S',
+      'application_name\x00x\x00'.codeUnits,
+    );
+    int queries = 0;
+    FakeServer server = await FakeServer.start((
+      Socket client,
+      int number,
+      int step,
+      Uint8List b,
+    ) async {
+      if (step == 0) return client.add(FakeServer.login);
+      if (++queries > 1) {
+        // after the rest of the message
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+        return client.add(FakeServer.done);
+      }
+      // the other isolate waits by then
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      client.add(<int>[...FakeServer.done, ...status.take(7)]);
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      client.add(status.sublist(7));
+    });
+    PgNativePool pool = PgNativePool.open(
+      host: '127.0.0.1',
+      port: server.port,
+      user: 'u',
+      database: 'd',
+      maxConnections: 1,
+    );
+    Future<PgNativeResult> first = pool.query('SELECT 1');
+    ReceivePort done = ReceivePort();
+    await Isolate.spawn(_once, <Object>[pool.handle, done.sendPort]);
+    await first;
+    expect(await done.first.timeout(const Duration(seconds: 3)), 'ok');
+    expect(server.connections, 1, reason: 'it moved after the message');
+    pool.close();
+    await server.stop();
+  });
+
+  test('a bad connection of the keeper does not stop a request', () async {
+    ProcessResult result = await Process.run(
+      Platform.resolvedExecutable,
+      <String>['run', 'test/fake_keeper.dart'],
+    ).timeout(const Duration(seconds: 60));
+    expect('${result.stdout}', contains('ok'), reason: '${result.stderr}');
   });
 
   test('an isolate that ends before it is ready leaves nothing', () async {
@@ -784,6 +909,30 @@ void _connections([bool Function()? works]) {
     }
   });
 
+  test('a connection is free after an answer of many reads', () async {
+    if (skipped()) return;
+    String app = 'dpg_reads_$pid';
+    for (int i = 0; i < 3; i++) {
+      PgNativePool pool = openPool(app, 1);
+      await pool.query('SELECT 1');
+      ReceivePort port = ReceivePort();
+      StreamIterator<Object?> answers = StreamIterator<Object?>(port);
+      // The pauses: the other isolate waits before the end.
+      Future<PgNativeResult> big = pool.query(
+        "SELECT i, repeat('x', 1000) AS x, pg_sleep(CASE WHEN i % 1000 = 0 "
+        'THEN 0.1 ELSE 0 END) IS NULL AS z FROM generate_series(1, 3000) i',
+      );
+      await Isolate.spawn(_once, <Object>[pool.handle, port.sendPort]);
+      expect((await big).rows, hasLength(3000));
+      // this isolate does nothing now, and still gives its connection
+      await answers.moveNext().timeout(const Duration(seconds: 3));
+      expect(answers.current, 'ok');
+      await answers.cancel();
+      pool.close();
+      await settle(app, 0);
+    }
+  });
+
   test('the connection of a killed query is not parked', () async {
     if (skipped()) return;
     String app = 'dpg_middle_$pid';
@@ -925,4 +1074,15 @@ Future<void> _owner(List<Object> args) async {
   int tx = await PgNativePool.fromHandle(args[0] as int).begin();
   (args[1] as SendPort).send(tx);
   await ReceivePort().first; // never comes
+}
+
+/// One query on the pool of another isolate.
+Future<void> _once(List<Object> args) async {
+  SendPort out = args[1] as SendPort;
+  try {
+    await PgNativePool.fromHandle(args[0] as int).query('SELECT 1 AS one');
+    out.send('ok');
+  } on Object catch (e) {
+    out.send('$e');
+  }
 }

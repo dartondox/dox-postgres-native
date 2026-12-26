@@ -131,7 +131,9 @@ final class _Link {
           );
         } on Object {
           // never from this package, and then a new one is better
-          return conn?.close();
+          conn?.close();
+          conn?.pool.settle();
+          return;
         }
         _use(conn);
       case [Say.dial, int slot, int fd, String address, int ticket]:
