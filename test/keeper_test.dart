@@ -284,6 +284,9 @@ void _keeper() {
       'application_name\x00x\x00'.codeUnits,
     );
     int queries = 0;
+    // The child must not get the connection first: it ends with its answer, and
+    // then the connection ends too.
+    Completer<void> asked = Completer<void>();
     FakeServer server = await FakeServer.start((
       Socket client,
       int number,
@@ -296,6 +299,7 @@ void _keeper() {
         await Future<void>.delayed(const Duration(milliseconds: 400));
         return client.add(FakeServer.done);
       }
+      asked.complete();
       // the other isolate waits by then
       await Future<void>.delayed(const Duration(milliseconds: 500));
       client.add(<int>[...FakeServer.done, ...status.take(7)]);
@@ -310,6 +314,7 @@ void _keeper() {
       maxConnections: 1,
     );
     Future<PgNativeResult> first = pool.query('SELECT 1');
+    await asked.future;
     ReceivePort done = ReceivePort();
     await Isolate.spawn(_once, <Object>[pool.handle, done.sendPort]);
     await first;
