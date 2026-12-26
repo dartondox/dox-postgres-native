@@ -213,9 +213,9 @@ void main() {
   });
 
   test('text: the ASCII check stops at the end of the value', () async {
-    // In the result buffer of Rust, the i32 length (little endian) of the
-    // next value comes straight after a value. A length of 233 starts with
-    // the byte 0xE9, a non-ASCII byte. The 8-byte check must not read it.
+    // In the receive buffer, the length (4 bytes) of the next value comes
+    // straight after a value. A length of 233 has the byte 0xE9, a
+    // non-ASCII byte. The 8-byte check must not read it.
     // Lengths 0 to 17 put the end of `t` at each place in a word.
     // ponytail: a check that reads past the end still gives the same text
     // here (the decoder reads only the value); it can only throw at the

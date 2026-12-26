@@ -213,7 +213,7 @@ void main() {
         'SELECT pg_sleep(10)',
         cancelToken: token,
       );
-      // let it go to Rust, but not yet to the server
+      // let it go to the connection, but not yet to the server
       await Future<void>.delayed(Duration.zero);
       token.cancel();
       await expectLater(slow.timeout(const Duration(seconds: 5)), cancelled);
@@ -223,7 +223,7 @@ void main() {
       await pool.query('DROP TABLE IF EXISTS pgn_cancel');
       await pool.query('CREATE TABLE pgn_cancel (n int)');
       PgCancelToken token = PgCancelToken();
-      // cancelled before the flush to Rust
+      // cancelled before the flush to the connection
       Future<PgNativeResult> a = pool.query(
         'INSERT INTO pgn_cancel VALUES (1)',
         cancelToken: token,

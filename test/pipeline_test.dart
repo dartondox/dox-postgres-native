@@ -240,5 +240,27 @@ void main() {
       expect(r.rows.first['n'], 0);
       expect((await pool.query(sql)).rows.first['y'], isNull);
     });
+
+    test('over 512 statements, the one used longest ago is closed', () async {
+      Future<int> kept(String sql) async =>
+          (await pool.query(
+                'SELECT count(*)::int AS n FROM pg_prepared_statements '
+                'WHERE statement = @s',
+                parameters: <String, Object>{'s': sql},
+              )).rows.first['n']
+              as int;
+      for (int i = 0; i < 520; i++) {
+        expect((await pool.query('SELECT $i AS lru')).rows.first['lru'], i);
+        // a use makes the first one young again
+        if (i == 500) await pool.query('SELECT 0 AS lru');
+      }
+      expect(await prepared(), 512);
+      expect(await kept('SELECT 0 AS lru'), 1);
+      expect(await kept('SELECT 1 AS lru'), 0);
+      expect(await kept('SELECT 519 AS lru'), 1);
+      // a closed one is prepared again
+      expect((await pool.query('SELECT 1 AS lru')).rows.first['lru'], 1);
+      expect(await prepared(), 512);
+    });
   });
 }

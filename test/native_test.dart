@@ -296,7 +296,7 @@ void main() {
   });
 
   test('a big result (sent without a copy) and int params', () async {
-    // over 64 KiB: Rust gives the bytes to Dart as external typed data
+    // over 64 KiB: more than one read of the socket
     PgNativeResult r = await native.query(
       "SELECT g, repeat('x', 100) AS t FROM generate_series(1, 2000) g",
     );
@@ -472,7 +472,7 @@ void main() {
     });
 
     test('a request sent after the end still gets an answer', () async {
-      // Sent in one batch: Rust got the second end and the query while the
+      // Sent in one batch: the second end and the query go out while the
       // first end still ran. They waited forever.
       int tx = await native.begin();
       List<Future<Object?>> after = <Future<Object?>>[
@@ -527,7 +527,7 @@ void main() {
             .then((PgNativeResult r) => r.rows.single['n']),
     ]);
     expect(burst, <int>[for (int i = 0; i < 500; i++) i]);
-    // the Rust side is idle now: a single query must still wake it
+    // the connections are idle now: a single query must still finish
     await Future<void>.delayed(const Duration(milliseconds: 200));
     PgNativeResult one = await native
         .query('SELECT 7 AS n')
