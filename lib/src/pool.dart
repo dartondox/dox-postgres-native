@@ -95,18 +95,14 @@ class PgCancelToken {
 /// settings share one pool: `maxConnections` is the limit of the process.
 class PgNativePool {
   /// The pool with the [handle] of a pool of this isolate or another one.
-  PgNativePool.fromHandle(this.handle) : _found = _engine.find(handle);
+  PgNativePool.fromHandle(this.handle);
 
   /// The pool id. Send it to another isolate, and use it there with
   /// [PgNativePool.fromHandle].
   final int handle;
 
-  Pool _found;
-
-  Pool get _pool {
-    Pool? same = _found.same;
-    return same == null ? _found : _found = same;
-  }
+  /// Not a field: this object can go to another isolate, and a [Pool] can not.
+  Pool get _pool => _engine.find(handle);
 
   /// true after [close]. The shared pool can stay open for other users of
   /// the same settings, so this object must refuse new work by itself.

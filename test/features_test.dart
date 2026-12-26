@@ -59,6 +59,16 @@ void main() {
   setUpAll(() => watcher = openPool('dpg_feat_watcher'));
   tearDownAll(() => watcher.close());
 
+  test('the pool object itself can go to another isolate', () async {
+    PgNativePool pool = openPool('dpg_feat_sent');
+    await pool.query('SELECT 1');
+    int n = await Isolate.run(
+      () async => (await pool.query('SELECT 5 AS n')).rows.single['n'] as int,
+    );
+    expect(n, 5);
+    pool.close();
+  });
+
   group('pool settings', () {
     test('requestTimeout fails a slow query, the pool still works', () async {
       String app = 'dpg_rt_$pid';
