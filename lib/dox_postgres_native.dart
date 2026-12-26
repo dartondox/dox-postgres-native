@@ -1,4 +1,4 @@
-/// Native Postgres client for Dart. The Dox ORM uses it as its default
+/// Postgres client in pure Dart. The Dox ORM uses it as its default
 /// Postgres driver.
 library;
 
