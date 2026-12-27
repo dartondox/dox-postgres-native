@@ -136,6 +136,39 @@ void main() {
     }
   });
 
+  test('text and JSON on both sides of the length for dox_convert', () {
+    for (String unit in <String>['a', 'é', '高', '🎉', 'ab é高🎉', '\ufeff']) {
+      for (int n in <int>[1, 31, 32, 62, 63, 64, 65, 66, 5000]) {
+        String t = 'a' * n + unit;
+        for (String s in <String>[unit * n, t, t.substring(1)]) {
+          Uint8List b = utf8.encode('xyz$s');
+          for (int oid in <int>[25, 142]) {
+            expect(
+              decodeValue(oid, Uint8List.sublistView(b, 3)),
+              utf8.decode(utf8.encode(s)),
+              reason: '$oid $unit $n',
+            );
+          }
+          Object doc = <String, Object?>{
+            s: <Object?>[s, 1.5, <Object?>[]],
+          };
+          expect(
+            _shape(decodeValue(114, utf8.encode(jsonEncode(doc)))),
+            _shape(jsonDecode(jsonEncode(doc))),
+          );
+        }
+      }
+    }
+  });
+
+  test('bad UTF-8 throws at each length', () {
+    for (int n in <int>[1, 63, 64, 65, 5000]) {
+      Uint8List b = utf8.encode('a' * n)..[n - 1] = 0xFF;
+      expect(() => decodeValue(25, b), throwsFormatException, reason: '$n');
+      expect(() => decodeValue(114, b), throwsFormatException, reason: '$n');
+    }
+  });
+
   test('bad json still throws', () {
     for (String doc in <String>[
       '[1,]',

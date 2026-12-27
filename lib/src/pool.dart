@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
-import 'dart:convert';
+import 'dart:convert' as sdk show utf8;
 import 'dart:ffi' show Int64Pointer;
 import 'dart:io'
     show
@@ -13,6 +13,7 @@ import 'dart:io'
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:dox_convert/dox_convert.dart';
 import 'package:dox_io/libc.dart' as c;
 import 'package:dox_io/pool.dart';
 import 'package:dox_io/tls.dart';
@@ -471,6 +472,13 @@ extension PgNativePoolRows on PgNativePool {
   );
 }
 
+/// From this length, dox_convert is faster with UTF-8 than the SDK.
+const int _longText = 64;
+
+/// From this length, dox_convert is also faster with ASCII text than the
+/// loop in [_Values._textOf].
+const int _longAscii = 512;
+
 /// The Dart values of the binary values of a row.
 abstract final class _Values {
   static const int _y2kMicros = 946684800000000;
@@ -484,19 +492,26 @@ abstract final class _Values {
   /// The UTF-8 text in `b[at..end]`. ASCII text skips the decoder
   /// object that each `utf8.decoder.convert` call makes. [d] views [b]:
   /// the check reads 8 bytes at a time, so the check of a long ASCII
-  /// text costs little next to the copy.
+  /// text costs little next to the copy. Other text goes to [_utf8].
   static String _textOf(Uint8List b, ByteData d, int at, int end) {
+    if (end - at >= _longAscii) return _utf8(b, at, end);
     int i = at;
     for (int last = end - 8; i <= last; i += 8) {
       if (d.getUint64(i, Endian.little) & 0x8080808080808080 != 0) {
-        return utf8.decoder.convert(b, at, end);
+        return _utf8(b, at, end);
       }
     }
     for (; i < end; i++) {
-      if (b[i] >= 0x80) return utf8.decoder.convert(b, at, end);
+      if (b[i] >= 0x80) return _utf8(b, at, end);
     }
     return String.fromCharCodes(b, at, end);
   }
+
+  /// The UTF-8 text in `b[at..end]`. For a short text, a view costs more
+  /// than dox_convert gains.
+  static String _utf8(Uint8List b, int at, int end) => end - at < _longText
+      ? sdk.utf8.decoder.convert(b, at, end)
+      : utf8.decode(Uint8List.sublistView(b, at, end));
 
   /// The JSON text in `b[at..end]`. Simple JSON goes through
   /// [_QuickJson], the rest through the Dart decoder.
@@ -565,7 +580,7 @@ abstract final class _Values {
       case 26: // oid
         return d.getUint32(at);
       case 18 || 142: // "char", xml
-        return utf8.decoder.convert(b, at, at + len);
+        return _utf8(b, at, at + len);
       case 1000 || // bool[]
           1005 || // int2[]
           1007 || // int4[]

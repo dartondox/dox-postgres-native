@@ -13,7 +13,7 @@ import 'src/wire.dart';
 /// - Each request ends, with rows or with a `PgException`. No other error,
 ///   and none that no code catches.
 /// - The bytes all at once and in pieces give the same result, for the
-///   requests up to the first stream.
+///   requests before the first stream, or for a stream that is the first.
 /// Before the run, two seeds from a real server must give their rows.
 /// The values of the rows go through the checks and the decoders of the
 /// result, so those are part of the target.
@@ -59,11 +59,12 @@ class RepliesTarget extends AsyncFuzzTarget {
     Uint8List stream = Uint8List.sublistView(input, 2 + count);
     List<String> whole = await server.run(setup, stream, max(1, stream.length));
     List<String> parts = await server.run(setup, stream, pieceOf(input));
-    // A stream is not sent together with other requests. The requests after
-    // the first stream go out when it ends, and the bytes of this server do
-    // not wait for them: in pieces, they can meet other bytes.
+    // A stream is not sent together with other requests: it goes out when the
+    // requests before it end, and the requests after it when it ends. The
+    // bytes of this server do not wait for that, so in pieces they can meet
+    // other bytes. So a stream counts only as the first request.
     int first = setup.indexWhere((int kind) => kind & 4 != 0);
-    same(whole, parts, first < 0 ? count : first + 1);
+    same(whole, parts, first < 0 ? count : max(first, 1));
   }
 }
 
