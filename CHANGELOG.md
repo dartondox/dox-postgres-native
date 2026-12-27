@@ -1,3 +1,8 @@
+## Unreleased
+
+- Faster: a text of 64 bytes or more, and JSON that is not simple, use the code of `dox_convert`. This applies to results and to parameters. Shorter text uses the same code as before.
+- This package now depends on `dox_convert`.
+
 ## 3.3.0-alpha.2
 
 - Fix: the driver reads the environment variables `SSL_CERT_FILE` and `SSL_CERT_DIR` again, as the versions before 3.3 did. Without `sslRootCert`, the driver trusts the Mozilla roots and the certificates of that file and of the files in those folders. They are in the place of the roots of the system. 3.3.0-alpha.1 did not read these variables.

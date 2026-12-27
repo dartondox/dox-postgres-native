@@ -58,7 +58,7 @@ base mixin _Params on OutBuffer {
   void _text(Object? v, bool inArray) {
     if (v is String) {
       if (inArray) return _quoted(v);
-      bytes(utf8.encode(v));
+      bytes(_utf8(v));
     } else if (v is int) {
       _digits(v);
     } else if (v is double) {
@@ -103,8 +103,11 @@ base mixin _Params on OutBuffer {
 
   /// [v] in double quotes, with `\` before `"` and `\`: an array item.
   void _quoted(String v) {
-    bytes(utf8.encode('"${v.replaceAll(r'\', r'\\').replaceAll('"', r'\"')}"'));
+    bytes(_utf8('"${v.replaceAll(r'\', r'\\').replaceAll('"', r'\"')}"'));
   }
+
+  static Uint8List _utf8(String v) =>
+      v.length < _longText ? sdk.utf8.encode(v) : utf8.encode(v);
 
   static final Uint8List _true = Uint8List.fromList('TRUE'.codeUnits);
   static final Uint8List _false = Uint8List.fromList('FALSE'.codeUnits);
