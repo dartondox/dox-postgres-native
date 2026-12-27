@@ -64,7 +64,11 @@ Future<void> settle(String app, int n) async {
 int sockets() {
   if (Platform.isLinux) {
     int found = 0;
-    for (FileSystemEntity e in Directory('/proc/self/fd').listSync()) {
+    // No look at what a link is for: one that closes in this time would fail
+    // the whole list.
+    for (FileSystemEntity e in Directory(
+      '/proc/self/fd',
+    ).listSync(followLinks: false)) {
       try {
         if (Link(e.path).targetSync().startsWith('socket:')) found++;
       } on FileSystemException {
