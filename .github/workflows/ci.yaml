@@ -36,7 +36,7 @@ jobs:
           docker run -d --name postgres -p 5432:5432 \
             -e POSTGRES_DB=postgres -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres \
             --health-cmd pg_isready --health-interval 2s postgres:16
-      - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+      - uses: dart-lang/setup-dart@cee4e449d4fea02e63936d7de06aebedcd436e91 # v1.9.0
         with:
           sdk: stable
       - name: Dart checks
@@ -105,7 +105,7 @@ jobs:
           echo "ssl = on" >> pg-tls/postgresql.conf
           pg_ctl -D pg -l pg.log -o "-p 5432" -w start
           pg_ctl -D pg-tls -l pg-tls.log -o "-p 5433" -w start
-      - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+      - uses: dart-lang/setup-dart@cee4e449d4fea02e63936d7de06aebedcd436e91 # v1.9.0
         with:
           sdk: stable
       - run: dart pub get
@@ -141,7 +141,7 @@ jobs:
         run: |
           v=$(sed -nE 's/^version:[[:space:]]*([^[:space:]]+).*/\1/p' pubspec.yaml)
           [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME, pubspec $v"; exit 1; }
-      - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+      - uses: dart-lang/setup-dart@cee4e449d4fea02e63936d7de06aebedcd436e91 # v1.9.0
         with:
           sdk: stable
       - name: Publish to pub.dev
