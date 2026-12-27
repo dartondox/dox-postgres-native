@@ -33,6 +33,8 @@ class FakeServer {
 
   void _serve(Socket socket) {
     socket.setOption(SocketOption.tcpNoDelay, true);
+    // a client that left is not an error of the target
+    socket.done.ignore();
     int turn = greets ? 0 : 1;
     // it reads to the end, so the client never gets a reset in place of
     // the bytes

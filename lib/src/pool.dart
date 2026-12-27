@@ -475,6 +475,10 @@ extension PgNativePoolRows on PgNativePool {
 /// From this length, dox_convert is faster with UTF-8 than the SDK.
 const int _longText = 64;
 
+/// From this length, dox_convert is also faster with ASCII text than the
+/// loop in [_Values._textOf].
+const int _longAscii = 512;
+
 /// The Dart values of the binary values of a row.
 abstract final class _Values {
   static const int _y2kMicros = 946684800000000;
@@ -488,17 +492,17 @@ abstract final class _Values {
   /// The UTF-8 text in `b[at..end]`. ASCII text skips the decoder
   /// object that each `utf8.decoder.convert` call makes. [d] views [b]:
   /// the check reads 8 bytes at a time, so the check of a long ASCII
-  /// text costs little next to the copy. A long text goes to dox_convert.
+  /// text costs little next to the copy. Other text goes to [_utf8].
   static String _textOf(Uint8List b, ByteData d, int at, int end) {
-    if (end - at >= _longText) return _utf8(b, at, end);
+    if (end - at >= _longAscii) return _utf8(b, at, end);
     int i = at;
     for (int last = end - 8; i <= last; i += 8) {
       if (d.getUint64(i, Endian.little) & 0x8080808080808080 != 0) {
-        return sdk.utf8.decoder.convert(b, at, end);
+        return _utf8(b, at, end);
       }
     }
     for (; i < end; i++) {
-      if (b[i] >= 0x80) return sdk.utf8.decoder.convert(b, at, end);
+      if (b[i] >= 0x80) return _utf8(b, at, end);
     }
     return String.fromCharCodes(b, at, end);
   }

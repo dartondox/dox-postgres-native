@@ -1,6 +1,6 @@
 ## Unreleased
 
-- Faster: a text of 64 bytes or more, and JSON that is not simple, use the code of `dox_convert`. This applies to results and to parameters. Shorter text uses the same code as before.
+- Faster: a text of 64 bytes or more, and JSON that is not simple, use the code of `dox_convert`. This applies to results and to parameters. Shorter text uses the same code as before. ASCII text in a result uses `dox_convert` from 512 bytes, because the code of the driver is faster below that size.
 - This package now depends on `dox_convert`.
 
 ## 3.3.0-alpha.2
