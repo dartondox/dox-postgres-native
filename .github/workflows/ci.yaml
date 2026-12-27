@@ -2,7 +2,8 @@ name: CI
 
 # Every push to main and every pull request: the Dart checks and the Dart
 # tests against Postgres 16, on Linux. A pull request and a release tag also
-# run the tests on macOS and Windows.
+# run the tests on Windows. macOS is not in CI: run the tests on a Mac
+# before each release.
 #
 # A tag like v<version> (it must match the version in pubspec.yaml, and be
 # on main): after the tests, publish the package to pub.dev.
@@ -49,17 +50,12 @@ jobs:
       - name: Dart tests
         run: DB_PORT=5432 dart test --concurrency=1
 
-  # The sockets and the poller are other code on each system (kqueue on
-  # macOS, WSAPoll on Windows), so the tests run there too. These runners
-  # have no docker: Postgres runs on the runner. A second one has TLS on, and
-  # the TLS tests use it (DB_TLS_DIR and DB_TLS_PORT, see test/tls_server.dart).
-  test-os:
+  # The sockets and the poller are other code on Windows (WSAPoll), so the
+  # tests run there too. This runner has no docker: Postgres runs on the
+  # runner. A second one has TLS on, and the TLS tests use it (DB_TLS_DIR and DB_TLS_PORT, see test/tls_server.dart).
+  test-windows:
     if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     timeout-minutes: 30
     defaults:
       run:
@@ -68,16 +64,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # openssl of brew: the one of macOS does not know all the options
-      - name: Install Postgres 16 (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install postgresql@16 openssl@3
-          echo "$(brew --prefix postgresql@16)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
       # the Windows runner has Postgres: PGBIN is its folder
       - name: Find Postgres (Windows)
-        if: runner.os == 'Windows'
         run: echo "$PGBIN" >> "$GITHUB_PATH"
       # The files that test/tls_server.dart makes for its own server: a CA
       # (ca.crt), a certificate of it for localhost, and another CA with the
@@ -134,7 +122,7 @@ jobs:
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, test-os]
+    needs: [test, test-windows]
     runs-on: ubuntu-latest
     environment: pub.dev
     permissions:

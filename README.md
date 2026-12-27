@@ -219,7 +219,7 @@ Connections without TLS do not use the library.
 
 ## Fuzzing
 
-The code that reads bytes from the server has fuzz targets in `fuzz/`. One file is one target. CI runs each target when `lib/` or `fuzz/` changes.
+The code that reads bytes from the server has fuzz targets in `fuzz/`. One file is one target. CI runs each target for a pull request that changes `lib/` or `fuzz/`.
 
 - `replies`: a server on a loopback port sends changed bytes as the answers to the queries of a connection. The input has some requests (queries, queries with fast rows, streams). Each request must end with rows or with a `PgException`. No other error is permitted. The bytes all at once and the bytes in small pieces must give the same result. The values of the rows go through the length checks and the decoders.
 - `login`: the same server sends changed bytes from the first message of a connection: clear text, MD5 and SCRAM requests, the key data and errors. The checks are those of `replies`.
