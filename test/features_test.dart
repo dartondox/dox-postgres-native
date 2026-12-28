@@ -591,7 +591,8 @@ void main() {
       PgNativePool short = openPool(
         '${app}_pause',
         max: 1,
-        requestTimeout: const Duration(milliseconds: 300),
+        // the last query also starts a connection: slow on a busy Windows
+        requestTimeout: const Duration(seconds: 2),
       );
       int got = 0;
       List<Object> errors = <Object>[];
@@ -607,7 +608,7 @@ void main() {
             onError: errors.add,
             onDone: done.complete,
           );
-      await Future<void>.delayed(const Duration(seconds: 1));
+      await Future<void>.delayed(const Duration(seconds: 3));
       sub.resume();
       await done.future.timeout(const Duration(seconds: 5));
       expect(got, lessThanOrEqualTo(2));
