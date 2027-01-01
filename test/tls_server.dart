@@ -108,7 +108,8 @@ final class TlsServer {
   Future<void> stop() async {
     String? name = _name;
     if (name == null) return;
-    await Process.run('docker', <String>['rm', '-f', name]);
+    // -v: its data goes too, or each run leaves a volume
+    await Process.run('docker', <String>['rm', '-f', '-v', name]);
     await _dir.delete(recursive: true);
   }
 }

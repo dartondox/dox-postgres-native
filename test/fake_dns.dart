@@ -111,6 +111,9 @@ Future<void> failover() async {
     }
   }
 
+  // The first query also starts the pool and compiles its code. That can take
+  // longer than the age, so it is not in the time of the run.
+  await pool.query('SELECT 1');
   await run(idle: false);
   check(old.connections >= 2 && next.connections == 0, 'the old server');
   now = two;
