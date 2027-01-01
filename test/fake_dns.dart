@@ -119,12 +119,13 @@ Future<void> failover() async {
   now = two;
   await run(idle: false);
   int before = old.connections;
+  int had = next.connections;
   check(next.connections >= 1, 'the new server');
   // with no DNS it stays there
   now = null;
   await run(idle: true);
   check(old.connections == before, 'not back to the old server');
-  check(next.connections >= 3, 'new connections with no DNS');
+  check(next.connections > had, 'new connections with no DNS');
   int all = old.connections + next.connections;
   check(lookups <= all, '$lookups lookups for $all connections');
 }

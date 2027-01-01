@@ -89,7 +89,8 @@ final class TlsServer {
       '--entrypoint', 'bash', 'postgres:16', '-c',
       'mkdir -p /certs && cp /in/server.crt /in/server.key /certs && '
           'chown postgres /certs/* && chmod 600 /certs/server.key && '
-          'exec docker-entrypoint.sh postgres -c ssl=on '
+          // it ends by itself when nobody stops it, eg. a killed test
+          'exec timeout -s INT 1200 docker-entrypoint.sh postgres -c ssl=on '
           '-c ssl_cert_file=/certs/server.crt '
           '-c ssl_key_file=/certs/server.key',
     ]);
