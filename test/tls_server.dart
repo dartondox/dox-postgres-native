@@ -89,7 +89,8 @@ final class TlsServer {
       '--entrypoint', 'bash', 'postgres:16', '-c',
       'mkdir -p /certs && cp /in/server.crt /in/server.key /certs && '
           'chown postgres /certs/* && chmod 600 /certs/server.key && '
-          'exec docker-entrypoint.sh postgres -c ssl=on '
+          // it ends by itself when nobody stops it, eg. a killed test
+          'exec timeout -s INT 1200 docker-entrypoint.sh postgres -c ssl=on '
           '-c ssl_cert_file=/certs/server.crt '
           '-c ssl_key_file=/certs/server.key',
     ]);
@@ -108,7 +109,8 @@ final class TlsServer {
   Future<void> stop() async {
     String? name = _name;
     if (name == null) return;
-    await Process.run('docker', <String>['rm', '-f', name]);
+    // -v: its data goes too, or each run leaves a volume
+    await Process.run('docker', <String>['rm', '-f', '-v', name]);
     await _dir.delete(recursive: true);
   }
 }

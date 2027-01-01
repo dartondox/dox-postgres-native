@@ -111,17 +111,21 @@ Future<void> failover() async {
     }
   }
 
+  // The first query also starts the pool and compiles its code. That can take
+  // longer than the age, so it is not in the time of the run.
+  await pool.query('SELECT 1');
   await run(idle: false);
   check(old.connections >= 2 && next.connections == 0, 'the old server');
   now = two;
   await run(idle: false);
   int before = old.connections;
+  int had = next.connections;
   check(next.connections >= 1, 'the new server');
   // with no DNS it stays there
   now = null;
   await run(idle: true);
   check(old.connections == before, 'not back to the old server');
-  check(next.connections >= 3, 'new connections with no DNS');
+  check(next.connections > had, 'new connections with no DNS');
   int all = old.connections + next.connections;
   check(lookups <= all, '$lookups lookups for $all connections');
 }
